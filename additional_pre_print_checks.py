@@ -80,9 +80,10 @@ class VirtualToolMap():
 			# add a hook here for HH ttg mapping to be done. (either auto ttg or ttg static at start)
 			self.tool_to_spoolid_mapping = []
 			self.tool_to_gate_mapping = []
-			ttg = self.checks.mmu_server.mmu_backend_config["mmu"]["ttg_map"]
-			gate_spool_id = self.checks.mmu_server.mmu_backend_config["mmu"]["gate_spool_id"]
-			for tool, tool_data in self.checks.mmu_server.mmu_backend_config["mmu"]["slicer_tool_map"]["tools"].items():
+			mmu = self.checks.mmu_state
+			ttg = mmu["ttg_map"]
+			gate_spool_id = mmu["gate_spool_id"]
+			for tool, tool_data in mmu["slicer_tool_map"]["tools"].items():
 				logging.debug(f"Detected tool {tool} in slicer_tool_map: {tool_data}")
 				self.tool_to_spoolid_mapping.append(gate_spool_id[ttg[int(tool)]])
 				self.tool_to_gate_mapping.append(ttg[int(tool)])
@@ -290,6 +291,8 @@ class AdditionalPrePrintChecks:
 
 		# Init mmu_server component
 		self.is_hh = False
+		self.mmu_state: Dict[str, Any] = {}
+		self._mmu_subscribed = False
 
 		# Register remote methods
 		if self.spoolman:
@@ -321,7 +324,29 @@ class AdditionalPrePrintChecks:
 			return False
 		await self.mmu_server._initialize_mmu()
 		self.is_hh = self.mmu_server._mmu_backend_enabled()
+		if self.is_hh:
+			await self._subscribe_mmu()
 		return self.is_hh
+
+	async def _subscribe_mmu(self) -> None:
+		"""
+		Keep a live copy of the Klipper 'mmu' object. mmu_server's own
+		mmu_backend_config is a one-shot snapshot and goes stale once HH
+		updates the tool/gate mapping. Re-subscribing returns a fresh full
+		status, which also re-seeds the copy after a Klipper restart.
+		"""
+		callback = None if self._mmu_subscribed else self._handle_status_update
+		status = await self.klippy_apis.subscribe_objects({"mmu": None}, callback, None)
+		if status is None:
+			logging.warning("Could not subscribe to mmu object, using mmu_server cached config")
+			self.mmu_state = self.mmu_server.mmu_backend_config.get("mmu", {})
+			return
+		self._mmu_subscribed = callback is not None or self._mmu_subscribed
+		self.mmu_state = dict(status.get("mmu", {}))
+
+	async def _handle_status_update(self, status: Dict[str, Any], eventtime: float) -> None:
+		if "mmu" in status:
+			self.mmu_state.update(status["mmu"])
 
 	async def _init_spool(self) -> Optional[int]:
 		"""
@@ -332,7 +357,7 @@ class AdditionalPrePrintChecks:
 			Spool ID if successful, None if no active spool or fetch failed
 		"""
 		if self.is_hh:
-			return self.mmu_server.mmu_backend_config["mmu"]["active_filament"]["spool_id"]
+			return self.mmu_state["active_filament"]["spool_id"]
 
 		if not self.spoolman:
 			return None
