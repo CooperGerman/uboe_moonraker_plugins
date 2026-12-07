@@ -13,7 +13,10 @@ from typing import TYPE_CHECKING, Dict, Any, Optional, List
 from packaging.version import Version
 from datetime import datetime, time, timedelta
 
-from ..components.uboe_metadata import ExtrusionPoints
+from ..components.uboe_metadata import (
+	EXTRUSION_POINTS_REF_FIELD,
+	ExtrusionPoints,
+)
 
 if TYPE_CHECKING:
 	from ..components.spoolman import SpoolManager
@@ -160,19 +163,11 @@ class ExtractedMetadata:
 		self.filament_weights = self._parse_filament_weights()
 		self.filament_names = self._parse_filament_names()
 		self.referenced_tools = self._parse_referenced_tools()
-		self.extrusion_sample_points = self._parse_extrusion_sample_points(report_error=False)
+		self.extrusion_sample_points: Optional[ExtrusionPoints] = None
+		self.extrusion_sample_points_ref = self.raw_metadata.get(
+			EXTRUSION_POINTS_REF_FIELD
+		)
 		self.processed_by_uboe = self.raw_metadata.get('processed_by_uboe', False)
-		# logging.info(f"Extrusion sample points: {self.extrusion_sample_points.to_dict()}")
-
-	def _parse_extrusion_sample_points(self, report_error: bool = True) -> Optional[ExtrusionPoints]:
-		points = self.raw_metadata.get('extrusion_sample_points')
-		if points is None:
-			if report_error:
-				self.error_body.append("No extrusion sample points in file metadata, skipping spool change estimation")
-			return None
-		if not isinstance(points, list):
-			points = [points]
-		return ExtrusionPoints(dict_init=points)
 
 	def refresh_from_storage(self, raw_metadata: MetadataStorage, filename: str) -> None:
 		"""Refresh processing fields after asynchronous metadata enrichment."""
@@ -180,10 +175,19 @@ class ExtractedMetadata:
 		if metadata is None:
 			self.processed_by_uboe = False
 			self.extrusion_sample_points = None
+			self.extrusion_sample_points_ref = None
 			return
 		self.raw_metadata = metadata
-		self.extrusion_sample_points = self._parse_extrusion_sample_points(report_error=False)
+		self.extrusion_sample_points_ref = metadata.get(
+			EXTRUSION_POINTS_REF_FIELD
+		)
 		self.processed_by_uboe = metadata.get('processed_by_uboe', False)
+
+	def has_extrusion_sample_points(self) -> bool:
+		return (
+			isinstance(self.extrusion_sample_points_ref, dict)
+			or isinstance(self.raw_metadata.get("extrusion_sample_points"), list)
+		)
 
 	def _parse_filament_weights(self) -> Optional[List[float]]:
 		weights = self.raw_metadata.get('filament_weights')
@@ -884,9 +888,29 @@ class AdditionalPrePrintChecks:
 	def _has_valid_extrusion_sample_points(self) -> bool:
 		return (
 			self.extracted_metadata.processed_by_uboe is True
-			and self.extracted_metadata.extrusion_sample_points is not None
-			and len(self.extracted_metadata.extrusion_sample_points) >= 2
+			and self.extracted_metadata.has_extrusion_sample_points()
 		)
+
+	async def _load_extrusion_sample_points(self) -> bool:
+		try:
+			points = await self.uboe_metadata.load_extrusion_sample_points(
+				self.filename
+			)
+		except (OSError, ValueError):
+			logging.exception(
+				f"Unable to lazily load extrusion sample points for {self.filename}"
+			)
+			self.error_body.append(
+				"Unable to load extrusion sample points from G-code footer."
+			)
+			return False
+		if len(points) < 2:
+			self.error_body.append(
+				"Extrusion sample point data does not contain enough points."
+			)
+			return False
+		self.extracted_metadata.extrusion_sample_points = points
+		return True
 
 	async def _wait_for_processed_by_uboe(self) -> tuple[bool, float]:
 		# Wait for the current metadata entry to contain valid enrichment.
@@ -897,7 +921,8 @@ class AdditionalPrePrintChecks:
 			self.filename,
 		)
 		if self._has_valid_extrusion_sample_points():
-			return True, asyncio.get_event_loop().time() - start_time
+			loaded = await self._load_extrusion_sample_points()
+			return loaded, asyncio.get_event_loop().time() - start_time
 
 		update = self._uboe_metadata_updates.setdefault(
 			self.filename,
@@ -922,7 +947,8 @@ class AdditionalPrePrintChecks:
 				"uboe_metadata processing completed without valid extrusion sample points."
 			)
 			return False, asyncio.get_event_loop().time() - start_time
-		return True, asyncio.get_event_loop().time() - start_time
+		loaded = await self._load_extrusion_sample_points()
+		return loaded, asyncio.get_event_loop().time() - start_time
 
 	async def _prep_checks(self, tool_gate_map=None, referenced_tools=None) -> bool | VirtualToolMap:
 		'''

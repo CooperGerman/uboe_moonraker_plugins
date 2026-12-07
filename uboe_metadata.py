@@ -11,19 +11,24 @@ import json
 import logging
 import asyncio
 import pathlib
-import shlex
 import argparse
+import functools
 from packaging.version import Version
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
 if TYPE_CHECKING:
     from ..confighelper import ConfigHelper
     from ..server import Server
-    from .shell_command import ShellCommandFactory
     from .file_manager.file_manager import FileManager
 
 MIN_NATIVE_WEIGHT_SUPPORT = Version("0.10.0")
 MIN_NATIVE_OBJ_HEIGHT = None
+EXTRUSION_POINTS_REF_FIELD = "extrusion_sample_points_ref"
+EXTRUSION_POINTS_REF_VERSION = 1
+SAMPLE_POINTS_RE = re.compile(
+    rb"^[ \t]*;[ \t]*UBOE_EXTRUSION_SAMPLE_POINTS:"
+    rb"[ \t]*(\[[^\r\n]*\])[ \t]*\r?\n?$"
+)
 
 def regex_find_float(pattern: str, data: str) -> Optional[float]:
     pattern = pattern.replace(r"(%F)", r"([0-9]*\.?[0-9]+)")
@@ -154,15 +159,89 @@ class UboeMetadata:
             "file_manager:metadata_processed", self._on_metadata_processed
         )
         self.file_manager: FileManager = self.server.lookup_component("file_manager")
-        self.cmd_lock = asyncio.Lock()
+        self._processing_lock = asyncio.Lock()
+        self._extrusion_points_cache: Dict[
+            str, Tuple[Dict[str, Any], ExtrusionPoints]
+        ] = {}
+        self._extrusion_points_loads: Dict[
+            str, Tuple[Dict[str, Any], asyncio.Future[ExtrusionPoints]]
+        ] = {}
 
-    def _gen_spoolchange_est_cmd(
-            self,
-            gc_path: pathlib.Path,
-        ) -> str:
-            cmd = str(__file__)
-            cmd = f"{sys.executable} {cmd} {shlex.quote(str(gc_path))}"
-            return cmd
+    @staticmethod
+    def _reference_signature(reference: Dict[str, Any]) -> Dict[str, Any]:
+        fields = (
+            "version",
+            "source",
+            "count",
+            "offset",
+            "length",
+            "uuid",
+            "modified",
+        )
+        return {field: reference.get(field) for field in fields}
+
+    async def load_extrusion_sample_points(
+        self, fname: str
+    ) -> ExtrusionPoints:
+        """Load points from their G-code footer outside the event loop."""
+        metadata = self.file_manager.get_metadata_storage().get(fname)
+        if not metadata:
+            raise ValueError(f"No metadata found for {fname}")
+
+        reference = metadata.get(EXTRUSION_POINTS_REF_FIELD)
+        if not isinstance(reference, dict):
+            legacy_points = metadata.get("extrusion_sample_points")
+            if isinstance(legacy_points, list):
+                return ExtrusionPoints(dict_init=legacy_points)
+            raise ValueError(f"No extrusion sample point reference for {fname}")
+
+        try:
+            expected_count = int(reference["count"])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError(f"Invalid extrusion sample point reference for {fname}")
+        signature = self._reference_signature(reference)
+        cached = self._extrusion_points_cache.get(fname)
+        if cached is not None and cached[0] == signature:
+            return cached[1]
+
+        pending = self._extrusion_points_loads.get(fname)
+        if pending is not None and pending[0] == signature:
+            return await asyncio.shield(pending[1])
+
+        gc_path = pathlib.Path(self.file_manager.get_directory()).joinpath(fname)
+        loop = asyncio.get_running_loop()
+        task = loop.run_in_executor(
+            None,
+            functools.partial(
+                extract_extrusion_sample_points_from_reference,
+                str(gc_path),
+                signature,
+            ),
+        )
+        self._extrusion_points_loads[fname] = (signature, task)
+        try:
+            points = await asyncio.shield(task)
+            if len(points) != expected_count:
+                raise ValueError(
+                    f"Extrusion sample point count changed while loading {fname}"
+                )
+            current = self._extrusion_points_loads.get(fname)
+            if current is not None and current[1] is task:
+                self._extrusion_points_cache[fname] = (signature, points)
+            return points
+        finally:
+            current = self._extrusion_points_loads.get(fname)
+            if current is not None and current[1] is task:
+                self._extrusion_points_loads.pop(fname, None)
+
+    def release_extrusion_sample_points(self, fname: Optional[str] = None) -> None:
+        """Release active-print data without waiting on background tasks."""
+        if fname is None:
+            self._extrusion_points_cache.clear()
+            self._extrusion_points_loads.clear()
+            return
+        self._extrusion_points_cache.pop(fname, None)
+        self._extrusion_points_loads.pop(fname, None)
 
     async def _on_metadata_processed(self, fname: str) -> None:
         '''
@@ -224,28 +303,25 @@ class UboeMetadata:
             if not "object_height" in updated and line is not None:
                 updated["object_height"] = line
 
-        # Invalidate enrichment from an earlier processing attempt while this
-        # file is being processed again.
+        # Invalidate enrichment and any cached points from an earlier attempt.
         updated.pop("extrusion_sample_points", None)
+        updated.pop(EXTRUSION_POINTS_REF_FIELD, None)
         updated.pop("processed_by_uboe", None)
+        self.release_extrusion_sample_points(fname)
 
-        async with self.cmd_lock:
-            scmd: ShellCommandFactory = self.server.lookup_component("shell_command")
-            sc_est_cmd = self._gen_spoolchange_est_cmd(f"{gc_path}/{fname}")
-            # catch the errors that could have occured running the command
+        async with self._processing_lock:
             try:
-                ret = await scmd.exec_cmd(sc_est_cmd, 60., log_stderr=True)
-            except Exception:
-                logging.error(f"UboeMetadata: Error executing uboe_metadata for {fname}")
-                gc_metadata.insert(fname, updated)
-                await self.server.send_event("uboe_metadata:update_finished", fname, False)
-                return
-            # if the script exited with an exception, ret might not contain valid JSON
-            # and json.loads(ret) could raise an error
-            try:
-                extrusion_sample_points = ExtrusionPoints(dict_init=json.loads(ret))
-            except (json.JSONDecodeError, AttributeError, KeyError, TypeError, ValueError):
-                logging.error(f"UboeMetadata: Failed to decode JSON from spool change estimate command output for {fname}: {ret}")
+                loop = asyncio.get_running_loop()
+                extraction = await loop.run_in_executor(
+                    None,
+                    extract_extrusion_sample_points_with_reference,
+                    f"{gc_path}/{fname}",
+                )
+                extrusion_sample_points, reference = extraction
+            except (OSError, ValueError):
+                logging.exception(
+                    f"UboeMetadata: Failed to extract sample points for {fname}"
+                )
                 gc_metadata.insert(fname, updated)
                 await self.server.send_event("uboe_metadata:update_finished", fname, False)
                 return
@@ -272,52 +348,102 @@ class UboeMetadata:
                 await self.server.send_event("uboe_metadata:update_finished", fname, False)
                 return
 
-        updated["extrusion_sample_points"] = extrusion_sample_points.to_dict()
+        reference["uuid"] = updated.get("uuid")
+        reference["modified"] = updated.get("modified")
+        updated[EXTRUSION_POINTS_REF_FIELD] = reference
         updated["processed_by_uboe"] = True
-        logging.info(f"UboeMetadata: Updated metadata with extrusion sample points for {fname}.")
+        logging.info(
+            f"UboeMetadata: Stored a reference to "
+            f"{reference['count']} extrusion sample points for {fname}."
+        )
         gc_metadata.insert(fname, updated)
         await self.server.send_event("uboe_metadata:update_finished", fname, True)
 
-def extract_extrusion_sample_points(gc_path: str) -> ExtrusionPoints:
-    logging.info(f"Extracting extrusion sample points from the executable-block footer of {gc_path}.")
-    sample_points_re = re.compile(
-        r"^[ \t]*;[ \t]*UBOE_EXTRUSION_SAMPLE_POINTS:[ \t]*(\[[^\r\n]*\])[ \t]*$"
-    )
-
+def _parse_sample_points_payload(
+    payload: bytes, gc_path: str
+) -> ExtrusionPoints:
     try:
-        with open(gc_path, "r", errors="replace") as gcode_file:
-            executable_block_end_found = False
-            marker_match = None
+        point_data = json.loads(payload)
+        if not isinstance(point_data, list):
+            raise ValueError("sample point marker must contain a JSON list")
+        return ExtrusionPoints(dict_init=point_data)
+    except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+        raise ValueError(f"Invalid UBOE_EXTRUSION_SAMPLE_POINTS footer in {gc_path}")
+
+
+def extract_extrusion_sample_points_with_reference(
+    gc_path: str,
+) -> Tuple[ExtrusionPoints, Dict[str, Any]]:
+    """Extract points once while recording a direct footer location."""
+    executable_block_end_found = False
+    marker_match = None
+    marker_offset = 0
+    try:
+        with open(gc_path, "rb") as gcode_file:
+            line_offset = 0
             for line in gcode_file:
                 if not executable_block_end_found:
-                    if line.strip() == "; EXECUTABLE_BLOCK_END":
+                    if line.strip() == b"; EXECUTABLE_BLOCK_END":
                         executable_block_end_found = True
-                    continue
-
-                match = sample_points_re.search(line)
-                if match:
-                    marker_match = match
+                else:
+                    match = SAMPLE_POINTS_RE.search(line)
+                    if match:
+                        marker_match = match
+                        marker_offset = line_offset + match.start(1)
+                line_offset += len(line)
     except OSError:
         raise OSError(f"Unable to read GCode file: {gc_path}")
 
     if not executable_block_end_found:
         raise ValueError(f"No ; EXECUTABLE_BLOCK_END marker found in {gc_path}")
-
     if marker_match is None:
         raise ValueError(
             f"No UBOE_EXTRUSION_SAMPLE_POINTS footer found after "
             f"; EXECUTABLE_BLOCK_END in {gc_path}"
         )
 
-    try:
-        point_data = json.loads(marker_match.group(1))
-        if not isinstance(point_data, list):
-            raise ValueError("sample point marker must contain a JSON list")
-        extrusion_sample_points = ExtrusionPoints(dict_init=point_data)
-    except (AttributeError, KeyError, TypeError, ValueError, json.JSONDecodeError):
-        raise ValueError(f"Invalid UBOE_EXTRUSION_SAMPLE_POINTS footer in {gc_path}")
+    payload = marker_match.group(1)
+    points = _parse_sample_points_payload(payload, gc_path)
+    reference = {
+        "version": EXTRUSION_POINTS_REF_VERSION,
+        "source": "gcode_footer",
+        "count": len(points),
+        "offset": marker_offset,
+        "length": len(payload),
+    }
+    return points, reference
 
-    return extrusion_sample_points
+
+def extract_extrusion_sample_points_from_reference(
+    gc_path: str, reference: Dict[str, Any]
+) -> ExtrusionPoints:
+    """Load a known JSON payload without rescanning the G-code."""
+    if reference.get("version") != EXTRUSION_POINTS_REF_VERSION:
+        raise ValueError("Unsupported extrusion sample point reference version")
+    if reference.get("source") != "gcode_footer":
+        raise ValueError("Unsupported extrusion sample point reference source")
+    try:
+        offset = int(reference["offset"])
+        length = int(reference["length"])
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("Invalid extrusion sample point reference")
+    if offset < 0 or length <= 2:
+        raise ValueError("Invalid extrusion sample point reference location")
+
+    try:
+        with open(gc_path, "rb") as gcode_file:
+            gcode_file.seek(offset)
+            payload = gcode_file.read(length)
+    except OSError:
+        raise OSError(f"Unable to read GCode file: {gc_path}")
+    if len(payload) != length:
+        raise ValueError(f"Extrusion sample point payload is truncated in {gc_path}")
+    return _parse_sample_points_payload(payload, gc_path)
+
+
+def extract_extrusion_sample_points(gc_path: str) -> ExtrusionPoints:
+    points, _reference = extract_extrusion_sample_points_with_reference(gc_path)
+    return points
 
 
 def load_component(config: ConfigHelper) -> UboeMetadata:

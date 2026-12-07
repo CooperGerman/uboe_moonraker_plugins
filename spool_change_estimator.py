@@ -136,6 +136,10 @@ class SpoolChangeEstimator:
 	async def _on_print_end(self, *args) -> None:
 		self.printing = False
 		self._job_active = False
+		self.additional_pre_print_checks.uboe_metadata.release_extrusion_sample_points(
+			self.additional_pre_print_checks.filename
+		)
+		self.additional_pre_print_checks.extracted_metadata = None
 		'''
 		Callback for when a print ends. In this case reset the extruder length
 		consumption reactor.

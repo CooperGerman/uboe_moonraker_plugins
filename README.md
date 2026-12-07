@@ -60,6 +60,11 @@ compacts the database with `VACUUM`. Use `--database /path/to/moonraker-sql.db`
 when the database is outside a standard `printer_data` or `moonraker_data`
 directory.
 
+Newly processed files store only an `extrusion_sample_points_ref` descriptor
+containing the point count and G-code byte range. The pre-print checks load the
+referenced footer asynchronously when needed, share concurrent loads, and
+release the in-memory points when the print ends.
+
 # Plugins
 
 ## Additional Pre-Print Checks

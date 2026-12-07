@@ -15,6 +15,7 @@ common = types.ModuleType("plugin_test.common")
 common.JobEvent = str
 metadata = types.ModuleType("plugin_test.components.uboe_metadata")
 metadata.ExtrusionPoints = object
+metadata.EXTRUSION_POINTS_REF_FIELD = "extrusion_sample_points_ref"
 sys.modules.update({
 	"plugin_test": package,
 	"plugin_test.components": components,
@@ -105,6 +106,26 @@ class PreparationTests(unittest.IsolatedAsyncioTestCase):
 		await checks.run_checks()
 		checks.server.send_event.assert_not_awaited()
 		checks.klippy_apis.pause_print.assert_awaited_once()
+
+	async def test_lazy_points_are_initialized_before_preparation_finishes(self):
+		checks = checks_module.AdditionalPrePrintChecks.__new__(
+			checks_module.AdditionalPrePrintChecks
+		)
+		points = [Mock(), Mock()]
+		checks.filename = "test.gcode"
+		checks.error_body = []
+		checks.extracted_metadata = Mock(extrusion_sample_points=None)
+		checks.uboe_metadata = Mock(
+			load_extrusion_sample_points=AsyncMock(return_value=points)
+		)
+
+		loaded = await checks._load_extrusion_sample_points()
+
+		self.assertTrue(loaded)
+		self.assertIs(checks.extracted_metadata.extrusion_sample_points, points)
+		checks.uboe_metadata.load_extrusion_sample_points.assert_awaited_once_with(
+			"test.gcode"
+		)
 
 
 if __name__ == "__main__":
