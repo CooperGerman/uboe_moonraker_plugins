@@ -1,4 +1,5 @@
 # vscode
 .vscode
 .history
+.venv
 __pycache__
