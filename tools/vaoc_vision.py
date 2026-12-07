@@ -1,0 +1,154 @@
+#!/usr/bin/env python3
+"""Image recognition worker for the VAOC Moonraker component."""
+
+import base64
+import json
+import math
+import sys
+
+import cv2
+import numpy as np
+
+
+def decode_image(data):
+    image = cv2.imdecode(
+        np.frombuffer(base64.b64decode(data, validate=True), dtype=np.uint8),
+        cv2.IMREAD_COLOR,
+    )
+    if image is None:
+        raise ValueError("Camera snapshot is not a readable image")
+    return image
+
+
+def edge_support(edges, circle):
+    x, y, radius = circle
+    angles = np.linspace(0, 2 * math.pi, 120, endpoint=False)
+    xs = np.rint(x + radius * np.cos(angles)).astype(int)
+    ys = np.rint(y + radius * np.sin(angles)).astype(int)
+    valid = (xs >= 0) & (xs < edges.shape[1]) & (ys >= 0) & (ys < edges.shape[0])
+    return float(np.count_nonzero(edges[ys[valid], xs[valid]])) / len(angles)
+
+
+def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
+    edges = cv2.Canny(blurred, 50, 140)
+    edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8))
+    circles = cv2.HoughCircles(
+        blurred, cv2.HOUGH_GRADIENT, dp=1, minDist=max(radius * 0.6, 8),
+        param1=100, param2=max(12, min(35, radius * 0.35)),
+        minRadius=max(3, int(radius * 0.75)),
+        maxRadius=max(4, int(radius * 1.25)),
+    )
+    candidates = []
+    if circles is not None:
+        height, width = gray.shape
+        for circle in circles[0]:
+            x, y, r = (float(value) for value in circle)
+            if (
+                math.hypot(x - center[0], y - center[1]) > search_radius
+                or x - r < 0 or y - r < 0 or x + r >= width or y + r >= height
+            ):
+                continue
+            support = edge_support(edges, (x, y, r))
+            if support >= min_support:
+                candidates.append((support, x, y, r))
+    candidates.sort(reverse=True)
+    if not candidates:
+        raise ValueError(f"No sufficiently complete {label} circle found")
+    if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.12:
+        raise ValueError(f"Ambiguous {label} circles found")
+    return candidates[0]
+
+
+def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offset=1.5):
+    height, width = image.shape[:2]
+    scale = min(1.0, 960 / width)
+    small = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 8:
+        raise ValueError("Camera image has insufficient contrast")
+    outer_radius = outer_diameter * pixels_per_mm * scale / 2
+    if outer_radius < 8 or outer_radius > min(gray.shape) / 2:
+        raise ValueError("Outer diameter is incompatible with the image scale")
+    outer = choose_circle(
+        gray, outer_radius, (gray.shape[1] / 2, gray.shape[0] / 2),
+        min(gray.shape) * 0.35, "outer nozzle",
+    )
+    _, ox, oy, outer_r = outer
+    ox, oy, outer_r = ox / scale, oy / scale, outer_r / scale
+    radius = nozzle_diameter * pixels_per_mm / 2
+    if radius < 5 or radius > outer_r * 0.5:
+        raise ValueError("Nozzle diameter is incompatible with the image scale")
+    search_radius = min(outer_r - radius * 1.25, max_hole_offset * pixels_per_mm)
+    if search_radius <= 0:
+        raise ValueError("Nozzle hole search area is too small")
+    half = math.ceil(search_radius + radius * 1.25 + 5)
+    x0 = max(0, int(ox) - half)
+    y0 = max(0, int(oy) - half)
+    x1 = min(width, int(ox) + half)
+    y1 = min(height, int(oy) + half)
+    crop = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
+    if crop.size == 0:
+        raise ValueError("Outer nozzle crop is empty")
+    hole = choose_circle(crop, radius, (ox - x0, oy - y0), search_radius,
+                         "nozzle hole", min_support=0.80)
+    support, x, y, r = hole
+    return {
+        "center": [x + x0, y + y0],
+        "radius": r,
+        "outer": [ox, oy, outer_r],
+        "edge_support": support,
+        "width": width,
+        "height": height,
+    }
+
+
+def preview(image, detection=None, target=None, crop_half=None):
+    height, width = image.shape[:2]
+    x0 = y0 = 0
+    if target is not None and crop_half is not None:
+        x0 = max(0, round(target[0] - crop_half))
+        y0 = max(0, round(target[1] - crop_half))
+        x1 = min(width, round(target[0] + crop_half))
+        y1 = min(height, round(target[1] + crop_half))
+        image = image[y0:y1, x0:x1]
+    scale = min(1.0, 960 / image.shape[1])
+    preview_image = cv2.resize(image, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if detection:
+        center = (round((detection["center"][0] - x0) * scale),
+                  round((detection["center"][1] - y0) * scale))
+        outer = detection["outer"]
+        cv2.circle(preview_image, (round((outer[0] - x0) * scale), round((outer[1] - y0) * scale)),
+                   round(outer[2] * scale), (0, 180, 255), 2)
+        cv2.circle(preview_image, center, max(2, round(detection["radius"] * scale)),
+                   (0, 255, 0), 2)
+    if target:
+        x, y = round((target[0] - x0) * scale), round((target[1] - y0) * scale)
+        cv2.line(preview_image, (x, 0), (x, preview_image.shape[0] - 1), (0, 255, 0), 1)
+        cv2.line(preview_image, (0, y), (preview_image.shape[1] - 1, y), (0, 255, 0), 1)
+    ok, encoded = cv2.imencode(".jpg", preview_image, [cv2.IMWRITE_JPEG_QUALITY, 82])
+    if not ok:
+        raise ValueError("Could not encode annotated snapshot")
+    return base64.b64encode(encoded).decode("ascii")
+
+
+def main():
+    request = json.load(sys.stdin)
+    image = decode_image(request["image"])
+    if request["operation"] == "detect":
+        try:
+            result = detect(image, request["pixels_per_mm"], request["outer_diameter"],
+                            request["nozzle_diameter"], request["max_hole_offset_mm"])
+        except ValueError as exc:
+            result = {"error": str(exc)}
+        result["preview"] = preview(image, result if "center" in result else None)
+    elif request["operation"] == "preview":
+        result = {"preview": preview(image, request.get("detection"), request.get("target"),
+                                     request.get("crop_half"))}
+    else:
+        raise ValueError("Unknown vision operation")
+    json.dump(result, sys.stdout, allow_nan=False)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Uboe automatic VAOC review</title>
+    <style>
+        body { margin: 2rem auto; max-width: 1200px; padding: 0 1rem; font: 16px system-ui, sans-serif; background: #17191c; color: #eee; }
+        .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+        img { display: block; width: 100%; }
+        figure { margin: 0; }
+        button { padding: .6rem 1rem; margin: .5rem .5rem .5rem 0; cursor: pointer; }
+        button:disabled { cursor: not-allowed; }
+        #error { color: #ff8e8e; white-space: pre-wrap; }
+    </style>
+</head>
+<body>
+    <h1>Uboe automatic VAOC</h1>
+    <p id="status">Connecting to Moonraker...</p>
+    <p id="measurement"></p>
+    <p id="instructions">The crosshair marks the T0 reference in both images. Check that the green circles identify the nozzle holes before approving.</p>
+    <p id="error" role="alert"></p>
+    <div class="images">
+        <figure id="figure-T0" hidden><figcaption>T0</figcaption><img id="image-T0" alt="Annotated T0 nozzle"></figure>
+        <figure id="figure-T1" hidden><figcaption>T1</figcaption><img id="image-T1" alt="Annotated T1 nozzle"></figure>
+    </div>
+    <div id="actions"></div>
+    <script>
+        const statusUrl = new URL('status', location.href);
+        const actionUrl = new URL('action', location.href);
+        const actions = document.getElementById('actions');
+        const error = document.getElementById('error');
+        let pending = false;
+
+        async function sendAction(action) {
+            pending = true;
+            renderButtons([]);
+            try {
+                const response = await fetch(actionUrl, {
+                    method: 'POST',
+                    headers: {'Content-Type': 'application/json'},
+                    body: JSON.stringify({action}),
+                });
+                if (!response.ok) throw new Error(await response.text());
+                error.textContent = '';
+            } catch (err) {
+                error.textContent = `Action failed: ${err.message}`;
+            } finally {
+                pending = false;
+                await update();
+            }
+        }
+
+        function renderButtons(items) {
+            actions.replaceChildren();
+            for (const [label, action] of items) {
+                const button = document.createElement('button');
+                button.textContent = label;
+                button.disabled = pending;
+                button.addEventListener('click', () => sendAction(action));
+                actions.appendChild(button);
+            }
+        }
+
+        async function update() {
+            try {
+                const response = await fetch(statusUrl, {cache: 'no-store'});
+                if (!response.ok) throw new Error(`HTTP ${response.status}`);
+                const state = (await response.json()).result;
+                document.getElementById('status').textContent = `${state.state}: ${state.message}`;
+                document.getElementById('measurement').textContent = state.residual_mm == null ? '' :
+                    `Residual ${state.residual_mm.toFixed(4)} mm; iteration ${state.iteration}; stable ${state.stable_iterations}.`;
+                for (const tool of ['T0', 'T1']) {
+                    const value = state.images && state.images[tool];
+                    document.getElementById(`figure-${tool}`).hidden = !value;
+                    if (value) document.getElementById(`image-${tool}`).src = `data:image/jpeg;base64,${value}`;
+                }
+                const options = {
+                    starting: [['Abort and restore', 'abort']],
+                    running: [['Abort and restore', 'abort']],
+                    intervention: [['Retry', 'retry'], ['Abort and restore', 'abort']],
+                    awaiting_detection_confirmation: [['Approve correction', 'approve'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
+                    awaiting_confirmation: [['Accept alignment', 'accept'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
+                    recovery: [['Restore offsets', 'abort']],
+                };
+                renderButtons(options[state.state] || []);
+            } catch (err) {
+                error.textContent = `Status unavailable: ${err.message}`;
+                renderButtons([]);
+            }
+        }
+        async function poll() {
+            await update();
+            setTimeout(poll, 2000);
+        }
+        poll();
+    </script>
+</body>
+</html>
