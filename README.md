@@ -39,6 +39,27 @@ Both methods will create symlinks for each plugin in the `moonraker/moonraker/co
 
 **After installation, you will need to restart the moonraker service for the changes to take effect.**
 
+## Cleaning historical extrusion sample points
+
+`extrusion_sample_points` was previously stored in Moonraker's normal G-code
+metadata. Moonraker copies that metadata into job history, which makes history
+requests unnecessarily large. The cleanup utility migrates both locations.
+
+Stop Moonraker before applying the migration:
+
+```bash
+sudo systemctl stop moonraker
+python3 ~/uboe_moonraker_plugins/tools/cleanup_extrusion_sample_points.py
+python3 ~/uboe_moonraker_plugins/tools/cleanup_extrusion_sample_points.py --apply
+sudo systemctl start moonraker
+```
+
+The first command is a read-only dry run. The apply command creates a timestamped
+backup beside `moonraker-sql.db`, updates current and historical metadata, and
+compacts the database with `VACUUM`. Use `--database /path/to/moonraker-sql.db`
+when the database is outside a standard `printer_data` or `moonraker_data`
+directory.
+
 # Plugins
 
 ## Additional Pre-Print Checks

@@ -30,6 +30,11 @@ symlinks:
 	$(info Setting up environment)
 	@bash $(CURDIR)/install.sh
 
+cleanup-metadata:
+	$(info Cleaning extrusion sample points from Moonraker metadata)
+	@$(CURDIR)/tools/cleanup_extrusion_sample_points.py
+	@$(CURDIR)/tools/cleanup_extrusion_sample_points.py --apply
+
 
 REQUIRED_BINS :=
 check_bins:
