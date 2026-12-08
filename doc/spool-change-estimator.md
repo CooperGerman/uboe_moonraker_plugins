@@ -6,6 +6,12 @@ are reported to the console; they are not a guarantee of actual runout time.
 
 ## Setup and operation
 
+The estimator requires extrusion sample points in each G-code file. Install
+and enable the [Uboe Extrusion Samples OrcaSlicer plugin](https://cloud.orcaslicer.com/p/35fa38b7824f),
+then re-export or re-send the sliced G-code so it contains the
+`UBOE_EXTRUSION_SAMPLE_POINTS` footer. See
+[uboe metadata](uboe-metadata.md) for the required footer and troubleshooting.
+
 Configure [additional pre-print checks](additional-pre-print-checks.md),
 [uboe metadata](uboe-metadata.md) and Spoolman first, then add:
 
