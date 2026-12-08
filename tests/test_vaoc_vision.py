@@ -82,6 +82,22 @@ class VisionTests(unittest.TestCase):
         self.assertAlmostEqual(result["center"][1], 390, delta=3)
         self.assertTrue(result["requires_confirmation"])
 
+    def test_weak_outer_ring_requires_confirmation(self):
+        image = np.full((800, 960, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 200, (170, 170, 170), -1)
+        cv2.circle(image, (480, 400), 199, (240, 240, 240), 3)
+        cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
+        original = self.vision.choose_circle
+
+        def weak_outer(gray, radius, center, search_radius, label, min_support=0.60):
+            result = original(gray, radius, center, search_radius, label, min_support)
+            return (0.58, *result[1:]) if label == "outer nozzle" else result
+
+        with patch.object(self.vision, "choose_circle", side_effect=weak_outer):
+            result = self.vision.detect(image, 100, 4, 0.4)
+        self.assertAlmostEqual(result["center"][0], 505, delta=3)
+        self.assertTrue(result["requires_confirmation"])
+
 
 if __name__ == "__main__":
     unittest.main()

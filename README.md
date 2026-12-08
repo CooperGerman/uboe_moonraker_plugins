@@ -163,9 +163,9 @@ Klipper remote methods are `uboe_vaoc_auto_align`, `uboe_vaoc_auto_start`,
 and `uboe_vaoc_action`.
 
 The `allow_unverified_motion` override disables per-correction review but does
-not remove final approval. Detections without a complete circle, or where the
-two hole-detection methods disagree, always require per-correction review,
-regardless of that override.
+not remove final approval. Detections with weak outer-ring support, without a
+complete hole circle, or where the two hole-detection methods disagree, always
+require per-correction review, regardless of that override.
 It is unsafe until detection and calibration have been validated on the actual
 machine; the vision edge score is not a calibrated confidence measure.
 

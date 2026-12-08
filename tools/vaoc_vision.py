@@ -125,7 +125,7 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
         raise ValueError("Outer diameter is incompatible with the image scale")
     outer = choose_circle(
         gray, outer_radius, (gray.shape[1] / 2, gray.shape[0] / 2),
-        min(gray.shape) * 0.35, "outer nozzle",
+        min(gray.shape) * 0.35, "outer nozzle", min_support=0.55,
     )
     _, ox, oy, outer_r = outer
     ox, oy, outer_r = ox / scale, oy / scale, outer_r / scale
@@ -150,7 +150,7 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
         complete_hole = None
     hole = choose_partial_hole(crop, radius, (ox - x0, oy - y0), search_radius)
     requires_confirmation = (
-        complete_hole is None or
+        outer[0] < 0.60 or complete_hole is None or
         math.hypot(complete_hole[1] - hole[1], complete_hole[2] - hole[2]) > radius * 0.2
     )
     support, x, y, r = hole
