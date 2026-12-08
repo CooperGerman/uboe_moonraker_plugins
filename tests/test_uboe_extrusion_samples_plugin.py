@@ -18,6 +18,28 @@ GCODE = (
     '; BEFORE_LAYER_CHANGE HEIGHT=0.4 LAYER=4\n'
     '; UBOE_METADATA EXTR_ID=1 V=20\n'
 )
+DECIMATION_GCODE = (
+    '; EXECUTABLE_BLOCK_END\n'
+    'M73 P0 R100\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=0.2 LAYER=1\n'
+    '; UBOE_METADATA EXTR_ID=0 V=10\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=0.4 LAYER=2\n'
+    '; UBOE_METADATA EXTR_ID=0 V=20\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=0.6 LAYER=3\n'
+    '; UBOE_METADATA EXTR_ID=1 V=4\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=0.8 LAYER=4\n'
+    '; UBOE_METADATA EXTR_ID=0 V=35\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=1.0 LAYER=5\n'
+    '; UBOE_METADATA EXTR_ID=1 V=20\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=1.2 LAYER=6\n'
+    '; UBOE_METADATA EXTR_ID=0 V=40\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=1.4 LAYER=7\n'
+    '; UBOE_METADATA EXTR_ID=1 V=34\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=1.6 LAYER=8\n'
+    '; UBOE_METADATA EXTR_ID=0 V=41\n'
+    '; BEFORE_LAYER_CHANGE HEIGHT=1.8 LAYER=9\n'
+    '; UBOE_METADATA EXTR_ID=1 V=38\n'
+)
 
 
 class ExecutionResult:
@@ -91,6 +113,27 @@ class UboeExtrusionPluginTests(unittest.TestCase):
                     self.assertEqual(result.status, 'error')
                     self.assertIn(message, result.message)
                     self.assertEqual(path.read_text(), content)
+
+    def test_decimation_uses_per_extruder_volume_steps_and_preserves_endpoints(self):
+        result = self.module.add_sample_points(DECIMATION_GCODE)
+        lines = result.splitlines()
+        marker = next(line for line in lines if line.startswith('; UBOE_EXTRUSION_SAMPLE_POINTS: '))
+        points = json.loads(marker.split(': ', 1)[1])
+        self.assertEqual(
+            [(point['extr_id'], point['extruded_volume_mm3']) for point in points],
+            [(0, 10.0), (1, 4.0), (0, 35.0), (1, 34.0), (0, 41.0), (1, 38.0)],
+        )
+        self.assertEqual(
+            [lines[point['line_number'] - 1] for point in points],
+            [
+                '; UBOE_METADATA EXTR_ID=0 V=10',
+                '; UBOE_METADATA EXTR_ID=1 V=4',
+                '; UBOE_METADATA EXTR_ID=0 V=35',
+                '; UBOE_METADATA EXTR_ID=1 V=34',
+                '; UBOE_METADATA EXTR_ID=0 V=41',
+                '; UBOE_METADATA EXTR_ID=1 V=38',
+            ],
+        )
 
     def test_other_pipeline_steps_do_not_touch_files(self):
         result = self.module.UboeExtrusionSamples().execute(

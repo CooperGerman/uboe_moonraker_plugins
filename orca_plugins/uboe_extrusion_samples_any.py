@@ -6,7 +6,7 @@
 # name = "Uboe Extrusion Samples"
 # description = "Adds extrusion sample points to exported G-code for Uboe spool analysis."
 # author = "Uboe S.A.S"
-# version = "1.0.0"
+# version = "1.0.1"
 # ///
 # Copyright 2025 Uboe S.A.S.
 # SPDX-License-Identifier: MIT
@@ -26,6 +26,28 @@ BEFORE_LAYER_CHANGE = re.compile(
 )
 M73 = re.compile(r"\bM73\b(?:[^\n\r]*\bP([0-9]+(?:\.[0-9]+)?))?[^\n\r]*\bR([0-9]+(?:\.[0-9]+)?)")
 SAMPLE_MARKER = re.compile(r"^\s*;\s*UBOE_EXTRUSION_SAMPLE_POINTS\s*:")
+MIN_SAMPLE_VOLUME_STEP_MM3 = 25.0
+
+
+def _decimate_sample_points(points, minimum_volume_step_mm3):
+    """Keep each extruder's endpoints and samples spaced by cumulative volume."""
+    if minimum_volume_step_mm3 <= 0:
+        return points
+
+    kept_indices = set()
+    last_kept_volume_by_extruder = {}
+    last_index_by_extruder = {}
+    for index, point in enumerate(points):
+        extruder_id = point["extr_id"]
+        volume = point["extruded_volume_mm3"]
+        previous_volume = last_kept_volume_by_extruder.get(extruder_id)
+        if previous_volume is None or volume - previous_volume >= minimum_volume_step_mm3:
+            kept_indices.add(index)
+            last_kept_volume_by_extruder[extruder_id] = volume
+        last_index_by_extruder[extruder_id] = index
+
+    kept_indices.update(last_index_by_extruder.values())
+    return [point for index, point in enumerate(points) if index in kept_indices]
 
 
 def add_sample_points(content):
@@ -75,6 +97,7 @@ def add_sample_points(content):
 
     if not points:
         raise ValueError("no UBOE_METADATA records found")
+    points = _decimate_sample_points(points, MIN_SAMPLE_VOLUME_STEP_MM3)
     block_end = next((index for index, line in enumerate(lines) if line.strip() == "; EXECUTABLE_BLOCK_END"), None)
     if block_end is None:
         raise ValueError("'; EXECUTABLE_BLOCK_END' not found")
