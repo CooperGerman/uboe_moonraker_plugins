@@ -1,7 +1,8 @@
 # Uboe Moonraker plugins
 
 Moonraker components for print preparation, spool monitoring, metadata,
-maintenance, and experimental RatOS nozzle alignment. Features depend on
+maintenance, and experimental RatOS nozzle alignment. The repository also
+includes an OrcaSlicer post-process for extrusion sampling. Features depend on
 Moonraker, Klipper, and the relevant printer configuration; see each guide
 before enabling a component.
 
@@ -12,6 +13,7 @@ before enabling a component.
 | [Additional pre-print checks](doc/additional-pre-print-checks.md) | Check spool availability, filament names, setup and estimated runout times. |
 | [Spool change estimator](doc/spool-change-estimator.md) | Report estimated spool changes during a print. |
 | [Uboe metadata](doc/uboe-metadata.md) | Enrich G-code metadata and load extrusion sample points on demand. |
+| [Uboe Extrusion Samples](doc/uboe-extrusion-samples.md) | OrcaSlicer post-process that adds sample points for the spool change estimator. |
 | [Uboe has updates](doc/uboe-has-updates.md) | Check configured repositories and offer updates. |
 | [Automatic VAOC](doc/uboe-vaoc.md) | Experimental, operator-reviewed RatOS nozzle alignment with snapshot archiving. |
 
