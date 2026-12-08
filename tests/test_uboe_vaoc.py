@@ -61,7 +61,70 @@ def printer_state(active=1):
     }
 
 
+class FakeConfig:
+    error = ValueError
+
+    def __init__(self, data_path, values=None):
+        self.values = values or {}
+        self.server = Mock()
+        self.server.get_app_args.return_value = {"data_path": str(data_path)}
+
+    def get_server(self):
+        return self.server
+
+    def get(self, name, default=None):
+        return self.values.get(name, default)
+
+    getboolean = get
+    getint = get
+    getfloat = get
+
+
 class SettingsTests(unittest.TestCase):
+    def test_snapshot_archive_defaults_to_local(self):
+        component = module.UboeVaoc(FakeConfig("/printer_data"))
+        self.assertEqual(component.archive.backend, "local")
+        self.assertEqual(component.archive.directory, pathlib.Path("/printer_data/uboe_vaoc_snapshots"))
+        self.assertIsNone(component.archive.credentials)
+
+    def test_legacy_nextcloud_credentials_keep_nextcloud_enabled(self):
+        config = FakeConfig("/printer_data", {
+            "snapshot_archive_enabled": True,
+            "snapshot_archive_credentials": "/private/nextcloud.json",
+        })
+        with self.assertLogs(level="INFO"):
+            component = module.UboeVaoc(config)
+        self.assertEqual(component.archive.backend, "nextcloud")
+        self.assertEqual(component.archive.credentials, pathlib.Path("/private/nextcloud.json"))
+
+    def test_explicit_nextcloud_backend(self):
+        config = FakeConfig("/printer_data", {
+            "snapshot_archive_backend": "nextcloud",
+            "snapshot_archive_credentials": "/private/nextcloud.json",
+        })
+        component = module.UboeVaoc(config)
+        self.assertEqual(component.archive.backend, "nextcloud")
+        self.assertEqual(component.archive.credentials, pathlib.Path("/private/nextcloud.json"))
+
+    def test_local_override_and_disabled_archiving(self):
+        config = FakeConfig("/printer_data", {
+            "snapshot_archive_backend": "local",
+            "snapshot_archive_credentials": "/private/nextcloud.json",
+        })
+        archive = module.UboeVaoc(config).archive
+        self.assertEqual(archive.backend, "local")
+        self.assertIsNone(archive.credentials)
+        self.assertIsNone(module.UboeVaoc(FakeConfig("/printer_data", {
+            "snapshot_archive_enabled": False,
+        })).archive)
+
+    def test_invalid_archive_configuration_is_rejected(self):
+        for values in ({"snapshot_archive_backend": "invalid"},
+                       {"snapshot_archive_backend": "nextcloud"},
+                       {"snapshot_archive_credentials": ""}):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                module.UboeVaoc(FakeConfig("/printer_data", values))
+
     def test_overrides_and_invalid_safety_values(self):
         opts = module.parse_settings(DEFAULTS, {"tolerance_mm": "0.02", "stable_iterations": "3"})
         self.assertEqual(opts["tolerance_mm"], 0.02)
@@ -149,6 +212,60 @@ class ArchiveTests(unittest.TestCase):
 
 
 class ArchiveWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_local_archive_saves_without_network_or_upload_queue(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = module.SnapshotArchive(pathlib.Path(temporary) / "spool")
+            with patch("urllib.request.build_opener") as opener:
+                await archive.start()
+                try:
+                    await archive.store(b"\xff\xd8\xfftest", {"tool": "T0"})
+                    records = archive._pending_records()
+                    self.assertEqual(len(records), 1)
+                    self.assertEqual((records[0] / "image.jpg").read_bytes(), b"\xff\xd8\xfftest")
+                    self.assertEqual(json.loads((records[0] / "record.json").read_text())["tool"], "T0")
+                    self.assertEqual(archive.pending, 0)
+                    self.assertIsNone(archive.task)
+                    opener.assert_not_called()
+                finally:
+                    await archive.close()
+
+    async def test_switching_from_local_uploads_existing_records(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            directory = root / "spool"
+            local = module.SnapshotArchive(directory)
+            await local.start()
+            await local.store(b"\xff\xd8\xfftest", {"tool": "T0"})
+            await local.close()
+
+            credentials = root / "credentials.json"
+            credentials.write_text(json.dumps({"share_url": "https://example.test/s/exampletoken"}))
+            credentials.chmod(0o600)
+            remote = {}
+
+            def open_request(request, timeout):
+                name = request.full_url.rsplit("/", 1)[-1]
+                if request.get_method() == "PUT":
+                    remote[name] = request.data
+                    return io.BytesIO()
+                return io.BytesIO(remote[name])
+
+            opener = Mock()
+            opener.open.side_effect = open_request
+            archive = module.SnapshotArchive(directory, credentials)
+            with patch("urllib.request.build_opener", return_value=opener):
+                await archive.start()
+                try:
+                    for _ in range(1000):
+                        if len(remote) == 2 and not archive._pending_records():
+                            break
+                        await asyncio.sleep(0.001)
+                    self.assertEqual(len(remote), 2)
+                    self.assertEqual(archive._pending_records(), [])
+                    self.assertIsNone(archive.error)
+                finally:
+                    await archive.close()
+
     async def test_unexpected_worker_failure_is_reported(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
@@ -330,11 +447,12 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_archive_status_is_exposed(self):
         self.component.archive = types.SimpleNamespace(
-            pending=2, error="Snapshot upload pending (HTTP 503)", incomplete=1
+            backend="nextcloud", pending=2, error="Snapshot upload pending (HTTP 503)", incomplete=1
         )
         result = await self.component.get_status(None)
         self.assertEqual(result["snapshot_archive"], {
-            "pending": 2, "error": "Snapshot upload pending (HTTP 503)", "incomplete": 1,
+            "backend": "nextcloud", "pending": 2,
+            "error": "Snapshot upload pending (HTTP 503)", "incomplete": 1,
         })
 
     async def test_partial_detection_requires_review_even_when_unverified_motion_enabled(self):

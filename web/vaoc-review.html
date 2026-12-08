@@ -80,7 +80,7 @@
                     `Alignment accepted and offsets saved.${state.mode === 'align' ? ' VAOC was left open; end it using your normal VAOC controls when safe.' : ''}` : '';
                 const archive = state.snapshot_archive;
                 document.getElementById('archive').textContent = archive ?
-                    `Snapshot archive: ${archive.pending} pending.${archive.error ? ` ${archive.error}` : ''}${archive.incomplete ? ` ${archive.incomplete} incomplete local records require inspection.` : ''}` : '';
+                    `Snapshot archive: ${archive.backend === 'local' ? 'local only.' : `Nextcloud, ${archive.pending} pending uploads.`}${archive.error ? ` ${archive.error}` : ''}${archive.incomplete ? ` ${archive.incomplete} incomplete local records require inspection.` : ''}` : '';
                 for (const tool of ['T0', 'T1']) {
                     const value = state.images && state.images[tool];
                     document.getElementById(`figure-${tool}`).hidden = !value;

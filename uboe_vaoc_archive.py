@@ -29,9 +29,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class SnapshotArchive:
-    def __init__(self, directory: pathlib.Path, credentials: pathlib.Path):
+    def __init__(self, directory: pathlib.Path, credentials: pathlib.Path | None = None):
         self.directory = directory.expanduser()
-        self.credentials = credentials.expanduser()
+        self.credentials = credentials.expanduser() if credentials is not None else None
+        self.backend = "nextcloud" if self.credentials is not None else "local"
         self.error: str | None = None
         self.pending = 0
         self.incomplete = 0
@@ -68,10 +69,13 @@ class SnapshotArchive:
 
     async def store(self, image: bytes, metadata: dict[str, Any]):
         await asyncio.to_thread(self._store, image, metadata)
-        self.pending += 1
-        self.wake.set()
+        if self.backend == "nextcloud":
+            self.pending += 1
+            self.wake.set()
 
     def _credentials(self):
+        if self.credentials is None:
+            raise ArchiveError("Nextcloud credentials are not configured")
         info = self.credentials.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_mode & 0o077:
             raise ArchiveError("Nextcloud credential file must be a private regular file")
@@ -174,8 +178,9 @@ class SnapshotArchive:
 
     async def start(self):
         self.incomplete = await asyncio.to_thread(self._recover_partial_records)
-        self.task = asyncio.create_task(self._run())
-        self.task.add_done_callback(self._worker_done)
+        if self.backend == "nextcloud":
+            self.task = asyncio.create_task(self._run())
+            self.task.add_done_callback(self._worker_done)
 
     def _worker_done(self, task: asyncio.Task):
         if task.cancelled():

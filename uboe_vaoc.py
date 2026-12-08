@@ -119,10 +119,22 @@ class UboeVaoc:
         self.worker = pathlib.Path(__file__).resolve().parent / "tools" / "vaoc_vision.py"
         self.review_page = pathlib.Path(__file__).resolve().parent / "web" / "vaoc-review.html"
         self.archive = None
-        if config.getboolean("snapshot_archive_enabled", False):
+        if config.getboolean("snapshot_archive_enabled", True):
             default_dir = pathlib.Path(self.server.get_app_args()["data_path"]) / "uboe_vaoc_snapshots"
             directory = pathlib.Path(config.get("snapshot_archive_dir", str(default_dir)))
-            credentials = pathlib.Path(config.get("snapshot_archive_credentials"))
+            credentials_path = config.get("snapshot_archive_credentials", None)
+            backend = config.get("snapshot_archive_backend", None)
+            if backend is None:
+                backend = "nextcloud" if credentials_path is not None else "local"
+                if credentials_path is not None:
+                    logging.info("VAOC snapshot archive: using Nextcloud for legacy credentials configuration")
+            if backend not in ("local", "nextcloud"):
+                raise config.error("snapshot_archive_backend must be local or nextcloud")
+            credentials = None
+            if backend == "nextcloud":
+                if not credentials_path:
+                    raise config.error("snapshot_archive_credentials is required for the Nextcloud backend")
+                credentials = pathlib.Path(credentials_path)
             self.archive = SnapshotArchive(directory, credentials)
         self.defaults = {
             "max_iterations": config.getint("max_iterations", 10),
@@ -183,6 +195,7 @@ class UboeVaoc:
         status = dict(self.status)
         if self.archive is not None:
             status["snapshot_archive"] = {
+                "backend": self.archive.backend,
                 "pending": self.archive.pending,
                 "error": self.archive.error,
                 "incomplete": self.archive.incomplete,
