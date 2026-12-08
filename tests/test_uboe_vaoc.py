@@ -133,6 +133,18 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.component.status["state"], "aborted")
         self.assertFalse(any("CORRECT" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
 
+    async def test_partial_detection_requires_review_even_when_unverified_motion_enabled(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20, "requires_confirmation": True}, printer_state(0)),
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+        ])
+        options = module.parse_settings(DEFAULTS, {"allow_unverified_motion": True})
+        task = asyncio.create_task(self.component.run("align", options))
+        await self.wait_for("awaiting_detection_confirmation")
+        self.assertFalse(any("CORRECT" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
+        await self.component.action("abort")
+        await task
+
     async def test_approved_correction_has_calibrated_direction_and_clamped_length(self):
         self.component.capture = AsyncMock(side_effect=[
             ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),

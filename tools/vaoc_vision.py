@@ -44,6 +44,19 @@ def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
         height, width = gray.shape
         for circle in circles[0]:
             x, y, r = (float(value) for value in circle)
+            if label == "outer nozzle":
+                step = max(1, round(radius * 0.015))
+                best = (edge_support(edges, (x, y, r)), x, y, r)
+                for dx in range(-2 * step, 2 * step + 1, step):
+                    for dy in range(-2 * step, 2 * step + 1, step):
+                        for dr in range(-3 * step, 3 * step + 1, step):
+                            candidate = (x + dx, y + dy, r + dr)
+                            if not radius * 0.75 <= candidate[2] <= radius * 1.25:
+                                continue
+                            support = edge_support(edges, candidate)
+                            if support > best[0]:
+                                best = (support, *candidate)
+                _, x, y, r = best
             if (
                 math.hypot(x - center[0], y - center[1]) > search_radius
                 or x - r < 0 or y - r < 0 or x + r >= width or y + r >= height
@@ -58,6 +71,46 @@ def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
     if len(candidates) > 1 and candidates[0][0] - candidates[1][0] < 0.12:
         raise ValueError(f"Ambiguous {label} circles found")
     return candidates[0]
+
+
+def choose_partial_hole(gray, radius, center, search_radius):
+    blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
+    edges = cv2.dilate(cv2.Canny(blurred, 50, 140), np.ones((3, 3), dtype=np.uint8))
+    circles = cv2.HoughCircles(
+        blurred, cv2.HOUGH_GRADIENT, dp=1, minDist=max(radius * 0.6, 8),
+        param1=100, param2=8, minRadius=max(3, int(radius * 0.75)),
+        maxRadius=max(4, int(radius * 1.25)),
+    )
+    candidates = []
+    height, width = gray.shape
+    for circle in [] if circles is None else circles[0]:
+        x, y, r = (float(value) for value in circle)
+        if math.hypot(x - center[0], y - center[1]) > search_radius:
+            continue
+        half = math.ceil(r * 1.6)
+        x0, y0 = int(x) - half, int(y) - half
+        x1, y1 = int(x) + half + 1, int(y) + half + 1
+        if x0 < 0 or y0 < 0 or x1 > width or y1 > height:
+            continue
+        yy, xx = np.ogrid[y0:y1, x0:x1]
+        distance = (xx - x) ** 2 + (yy - y) ** 2
+        patch = gray[y0:y1, x0:x1]
+        core = patch[distance < (r * 0.6) ** 2]
+        rim = patch[(distance > r ** 2) & (distance < (r * 1.6) ** 2)]
+        support = edge_support(edges, (x, y, r))
+        contrast = float(np.mean(rim) - np.mean(core))
+        if support >= 0.4 and contrast >= 50:
+            candidates.append((contrast + 30 * support, support, x, y, r))
+    candidates.sort(reverse=True)
+    if not candidates:
+        raise ValueError("No sufficiently clear partial nozzle hole found")
+    best = candidates[0]
+    for candidate in candidates[1:]:
+        if math.hypot(candidate[2] - best[2], candidate[3] - best[3]) > 1.25 * radius:
+            if best[0] - candidate[0] < 20:
+                raise ValueError("Ambiguous partial nozzle hole candidates")
+            break
+    return best[1:]
 
 
 def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offset=1.5):
@@ -90,14 +143,23 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
     crop = cv2.cvtColor(image[y0:y1, x0:x1], cv2.COLOR_BGR2GRAY)
     if crop.size == 0:
         raise ValueError("Outer nozzle crop is empty")
-    hole = choose_circle(crop, radius, (ox - x0, oy - y0), search_radius,
-                         "nozzle hole", min_support=0.80)
+    try:
+        complete_hole = choose_circle(crop, radius, (ox - x0, oy - y0), search_radius,
+                                      "nozzle hole", min_support=0.80)
+    except ValueError:
+        complete_hole = None
+    hole = choose_partial_hole(crop, radius, (ox - x0, oy - y0), search_radius)
+    requires_confirmation = (
+        complete_hole is None or
+        math.hypot(complete_hole[1] - hole[1], complete_hole[2] - hole[2]) > radius * 0.2
+    )
     support, x, y, r = hole
     return {
         "center": [x + x0, y + y0],
         "radius": r,
         "outer": [ox, oy, outer_r],
         "edge_support": support,
+        "requires_confirmation": requires_confirmation,
         "width": width,
         "height": height,
     }

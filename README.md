@@ -71,10 +71,10 @@ release the in-memory points when the print ends.
 
 This component uses OpenCV to compare the T0 and T1 nozzle holes in RatOS
 VAOC camera snapshots. It is **experimental and not validated for printer
-motion**. In particular, both supplied dirty-nozzle images were rejected by
-the current detector; cleaning, better lighting, or further detector work may
-be necessary. Do not rely on it for unattended calibration. No machine-specific
-calibration values are included.
+motion**. Dirty or obstructed holes may be rejected or incorrectly located;
+cleaning, better lighting, or further detector work may be necessary. Do not
+rely on it for unattended calibration. No machine-specific calibration values
+are included.
 
 ### Setup
 
@@ -163,9 +163,11 @@ Klipper remote methods are `uboe_vaoc_auto_align`, `uboe_vaoc_auto_start`,
 and `uboe_vaoc_action`.
 
 The `allow_unverified_motion` override disables per-correction review but does
-not remove final approval. It is unsafe until detection and calibration have
-been validated on the actual machine; the vision edge score is not a calibrated
-confidence measure.
+not remove final approval. Detections without a complete circle, or where the
+two hole-detection methods disagree, always require per-correction review,
+regardless of that override.
+It is unsafe until detection and calibration have been validated on the actual
+machine; the vision edge score is not a calibrated confidence measure.
 
 ---
 

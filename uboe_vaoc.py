@@ -465,7 +465,8 @@ class UboeVaoc:
                 x *= step / residual
                 y *= step / residual
                 self.status["correction_xy"] = [x, y]
-                if not options["allow_unverified_motion"]:
+                if (not options["allow_unverified_motion"] or
+                        t0.get("requires_confirmation") or t1.get("requires_confirmation")):
                     previews = {}
                     for tool, image, detection in ((0, image0, t0), (1, image1, t1)):
                         result = await self.vision({"operation": "preview", "image": image,
