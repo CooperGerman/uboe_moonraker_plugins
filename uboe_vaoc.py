@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from ..common import RequestType
+from .uboe_vaoc_archive import SnapshotArchive
 
 if TYPE_CHECKING:
     from ..common import WebRequest
@@ -117,6 +118,12 @@ class UboeVaoc:
         self.review_url = config.get("review_url", "/server/uboe_vaoc/review").replace("\n", "").replace("\r", "")
         self.worker = pathlib.Path(__file__).resolve().parent / "tools" / "vaoc_vision.py"
         self.review_page = pathlib.Path(__file__).resolve().parent / "web" / "vaoc-review.html"
+        self.archive = None
+        if config.getboolean("snapshot_archive_enabled", False):
+            default_dir = pathlib.Path(self.server.get_app_args()["data_path"]) / "uboe_vaoc_snapshots"
+            directory = pathlib.Path(config.get("snapshot_archive_dir", str(default_dir)))
+            credentials = pathlib.Path(config.get("snapshot_archive_credentials"))
+            self.archive = SnapshotArchive(directory, credentials)
         self.defaults = {
             "max_iterations": config.getint("max_iterations", 10),
             "stable_iterations": config.getint("stable_iterations", 3),
@@ -155,6 +162,12 @@ class UboeVaoc:
         self.original = await self.database.get_item("uboe_vaoc", "pending", None)
         if self.original is not None:
             self.set_status("recovery", "An interrupted run needs its original XY offsets restored.")
+        if self.archive is not None:
+            await self.archive.start()
+
+    async def close(self):
+        if self.archive is not None:
+            await self.archive.close()
 
     def set_status(self, state: str, message: str, **values: Any):
         self.status.update(state=state, message=message, **values)
@@ -167,7 +180,14 @@ class UboeVaoc:
         logging.info("VAOC auto alignment: %s: %s", state, message)
 
     async def get_status(self, request: WebRequest):
-        return self.status
+        status = dict(self.status)
+        if self.archive is not None:
+            status["snapshot_archive"] = {
+                "pending": self.archive.pending,
+                "error": self.archive.error,
+                "incomplete": self.archive.incomplete,
+            }
+        return status
 
     async def get_review(self, request: WebRequest):
         return self.review_page.read_text(encoding="utf-8")
@@ -337,12 +357,23 @@ class UboeVaoc:
             raise AlignmentError("Invalid saved nozzle diameter")
         captures = []
         current = before
-        for _ in range(3):
+        for sample in range(1, 4):
             self.check_abort()
             response = await AsyncHTTPClient().fetch(
                 HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
                             headers={"Cache-Control": "no-cache"})
             )
+            if self.archive is not None:
+                await self.archive.store(response.body, {
+                    "source": "automatic_vaoc",
+                    "mode": self.status.get("mode"),
+                    "iteration": self.status.get("iteration"),
+                    "tool": f"T{tool}",
+                    "sample": sample,
+                    "nozzle_diameter_mm": nozzle,
+                    "position": position,
+                    "settings": options,
+                })
             if len(response.body) > 20 * 1024 * 1024:
                 raise AlignmentError("Snapshot is larger than 20 MiB")
             current = await self.check_active(tool)

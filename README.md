@@ -169,7 +169,29 @@ max_total_mm: 2
 settle_seconds: 1
 allow_unverified_motion: False
 # review_url: /server/uboe_vaoc/review
+# snapshot_archive_enabled: False
+# snapshot_archive_dir: ~/printer_data/uboe_vaoc_snapshots
+# snapshot_archive_credentials: ~/.config/uboe-vaoc/nextcloud.json
 ```
+
+For snapshot archiving, enable `snapshot_archive_enabled` and set
+`snapshot_archive_credentials` to a private JSON file with `share_url` (an
+HTTPS Nextcloud public folder share URL) and optional `share_password`. The
+share must permit both uploading and reading files. Keep this file outside Git
+and readable only by the Moonraker user (mode 600). Re-run the installer when
+upgrading to add the archive helper, then restart Moonraker when safe.
+
+The archive saves each original snapshot and capture metadata locally before
+recognition, including failed detections. If local saving fails, the alignment
+fails and attempts to restore its original offsets. A background worker uploads
+the image and JSON metadata to the shared folder, reads them back to verify
+their checksums, and retries failures. Upload status is displayed on the review
+page and in the status API; upload failures are also logged. Local copies are
+retained after upload, so monitor disk space and manage retention manually.
+After a crash, complete partial records are recovered on restart; incomplete
+records are reported for manual inspection and are not uploaded.
+Images contain camera data and metadata includes printer position and settings;
+protect the local directory and the Nextcloud share accordingly.
 
 `pixel_to_xy` is a row-major 2×2 matrix mapping a **raw snapshot pixel
 displacement** to the XY machine displacement that produced it. To measure it,

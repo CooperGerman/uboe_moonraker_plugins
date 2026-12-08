@@ -1,9 +1,13 @@
 import asyncio
 import importlib.util
+import io
+import json
 import pathlib
 import sys
+import tempfile
 import types
 import unittest
+import urllib.error
 from enum import IntFlag
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -27,6 +31,7 @@ spec = importlib.util.spec_from_file_location("vaoc_test.components.uboe_vaoc", 
 module = importlib.util.module_from_spec(spec)
 sys.modules[spec.name] = module
 spec.loader.exec_module(module)
+from vaoc_test.components.uboe_vaoc_archive import ArchiveError
 
 
 DEFAULTS = {
@@ -80,6 +85,117 @@ class SettingsTests(unittest.TestCase):
             module.select_representative(captures, opts)
 
 
+class ArchiveTests(unittest.TestCase):
+    def test_complete_partial_record_is_recovered_and_incomplete_is_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            archive = module.SnapshotArchive(root / "spool", root / "credentials.json")
+            archive._store(b"snapshot", {"tool": "T0"})
+            record = archive._pending_records()[0]
+            record.rename(record.parent / f".{record.name}.partial")
+            (record.parent / f".{'a' * 32}.partial").mkdir()
+            self.assertEqual(archive._recover_partial_records(), 1)
+            self.assertEqual(len(archive._pending_records()), 1)
+
+    def test_interrupted_upload_is_retried_and_verified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            credentials = root / "credentials.json"
+            credentials.write_text(json.dumps({
+                "share_url": "https://example.test/s/exampletoken",
+                "share_password": "",
+            }))
+            credentials.chmod(0o600)
+            archive = module.SnapshotArchive(root / "spool", credentials)
+            archive._store(b"\xff\xd8\xfftest", {"tool": "T0"})
+            records = archive._pending_records()
+            remote = {}
+            fail_once = True
+
+            def open_request(request, timeout):
+                nonlocal fail_once
+                name = request.full_url.rsplit("/", 1)[-1]
+                if request.get_method() == "PUT":
+                    if name in remote:
+                        raise urllib.error.HTTPError(request.full_url, 412, "", {}, None)
+                    if name.endswith(".json") and fail_once:
+                        fail_once = False
+                        raise urllib.error.HTTPError(request.full_url, 503, "", {}, None)
+                    remote[name] = request.data
+                    return io.BytesIO()
+                return io.BytesIO(remote[name])
+
+            opener = Mock()
+            opener.open.side_effect = open_request
+            with patch("urllib.request.build_opener", return_value=opener):
+                with self.assertRaises(urllib.error.HTTPError):
+                    archive._sync(records)
+                self.assertEqual(len(archive._pending_records()), 1)
+                archive._sync(archive._pending_records())
+            self.assertEqual(archive._pending_records(), [])
+            self.assertEqual(len(remote), 2)
+
+    def test_insecure_credentials_do_not_upload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            credentials = root / "credentials.json"
+            credentials.write_text("{}")
+            credentials.chmod(0o644)
+            archive = module.SnapshotArchive(root / "spool", credentials)
+            archive._store(b"snapshot", {"tool": "T1"})
+            with self.assertRaisesRegex(ArchiveError, "private regular file"):
+                archive._sync(archive._pending_records())
+            self.assertEqual(len(archive._pending_records()), 1)
+
+
+class ArchiveWorkerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_unexpected_worker_failure_is_reported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            archive = module.SnapshotArchive(root / "spool", root / "credentials.json")
+            with patch.object(archive, "_run", side_effect=RuntimeError("unexpected")):
+                await archive.start()
+                for _ in range(1000):
+                    if archive.error:
+                        break
+                    await asyncio.sleep(0.001)
+                self.assertEqual(archive.error, "Snapshot uploader stopped unexpectedly")
+
+    async def test_failed_upload_is_reported_and_retried(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            archive = module.SnapshotArchive(root / "spool", root / "credentials.json")
+            archive._store(b"snapshot", {"tool": "T0"})
+            calls = 0
+
+            def sync(records):
+                nonlocal calls
+                calls += 1
+                if calls == 1:
+                    raise OSError("network unavailable")
+                for record in records:
+                    (record / "uploaded").write_text("verified")
+
+            with patch.object(archive, "_sync", side_effect=sync):
+                await archive.start()
+                try:
+                    for _ in range(1000):
+                        if archive.error:
+                            break
+                        await asyncio.sleep(0.001)
+                    self.assertIsNotNone(archive.error)
+                    self.assertEqual(archive.pending, 1)
+                    archive.wake.set()
+                    for _ in range(1000):
+                        if calls >= 2 and archive.error is None:
+                            break
+                        await asyncio.sleep(0.001)
+                    self.assertIsNone(archive.error)
+                    self.assertEqual(archive.pending, 0)
+                finally:
+                    await archive.close()
+
+
 class AlignmentTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.component = module.UboeVaoc.__new__(module.UboeVaoc)
@@ -93,6 +209,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.status = {"state": "starting"}
         self.component.review_url = "/server/uboe_vaoc/review"
         self.component.snapshot_url = "http://127.0.0.1/snapshot"
+        self.component.archive = None
         self.component.original = None
         self.component.decision = asyncio.Queue(maxsize=1)
         self.component.action_pending = False
@@ -147,6 +264,15 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.component.status["state"], "aborted")
         self.assertFalse(any("CORRECT" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
 
+    async def test_archive_failure_restores_offsets(self):
+        self.component.capture = AsyncMock(side_effect=OSError("disk full"))
+        await self.component.run("align", module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(self.component.status["state"], "error")
+        self.assertTrue(any("GUARDED_RESTORE" in call.args[0]
+                            for call in self.component.klippy.run_gcode.call_args_list))
+        self.assertFalse(any("GUARDED_CORRECT" in call.args[0]
+                             for call in self.component.klippy.run_gcode.call_args_list))
+
     async def test_capture_rejects_nonrepeatable_nozzle_centers(self):
         response = Mock(body=b"snapshot")
         http = Mock(fetch=AsyncMock(return_value=response))
@@ -175,6 +301,41 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
             _, result, _ = await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
         self.assertEqual(result["center"], [481, 400])
         self.assertTrue(result["requires_confirmation"])
+
+    async def test_failed_detection_still_archives_original_snapshot(self):
+        response = Mock(body=b"raw snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.archive = Mock()
+        self.component.archive.store = AsyncMock()
+        self.component.vision = AsyncMock(return_value={"error": "no hole", "preview": "image"})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaises(module.DetectionError):
+                await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        data, metadata = self.component.archive.store.await_args.args
+        self.assertEqual(data, b"raw snapshot")
+        self.assertEqual(metadata["tool"], "T0")
+        self.assertEqual(metadata["sample"], 1)
+
+    async def test_archive_failure_stops_capture_before_recognition(self):
+        response = Mock(body=b"raw snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.archive = Mock()
+        self.component.archive.store = AsyncMock(side_effect=OSError("disk full"))
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(OSError, "disk full"):
+                await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.component.vision.assert_not_awaited()
+
+    async def test_archive_status_is_exposed(self):
+        self.component.archive = types.SimpleNamespace(
+            pending=2, error="Snapshot upload pending (HTTP 503)", incomplete=1
+        )
+        result = await self.component.get_status(None)
+        self.assertEqual(result["snapshot_archive"], {
+            "pending": 2, "error": "Snapshot upload pending (HTTP 503)", "incomplete": 1,
+        })
 
     async def test_partial_detection_requires_review_even_when_unverified_motion_enabled(self):
         self.component.capture = AsyncMock(side_effect=[
