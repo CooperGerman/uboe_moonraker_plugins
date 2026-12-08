@@ -18,6 +18,8 @@
     <h1>Uboe automatic VAOC</h1>
     <p id="status">Connecting to Moonraker...</p>
     <p id="measurement"></p>
+    <p id="correction"></p>
+    <p id="completion"></p>
     <p id="instructions">The crosshair marks the T0 reference in both images. Check that the green circles identify the nozzle holes before approving.</p>
     <p id="error" role="alert"></p>
     <div class="images">
@@ -70,6 +72,11 @@
                 document.getElementById('status').textContent = `${state.state}: ${state.message}`;
                 document.getElementById('measurement').textContent = state.residual_mm == null ? '' :
                     `Residual ${state.residual_mm.toFixed(4)} mm; iteration ${state.iteration}; stable ${state.stable_iterations}.`;
+                document.getElementById('correction').textContent =
+                    state.state === 'awaiting_detection_confirmation' && state.correction_xy ?
+                    `Proposed correction: X ${state.correction_xy[0].toFixed(4)} mm, Y ${state.correction_xy[1].toFixed(4)} mm.` : '';
+                document.getElementById('completion').textContent = state.state === 'completed' ?
+                    `Alignment accepted and offsets saved.${state.mode === 'align' ? ' VAOC was left open; end it using your normal VAOC controls when safe.' : ''}` : '';
                 for (const tool of ['T0', 'T1']) {
                     const value = state.images && state.images[tool];
                     document.getElementById(`figure-${tool}`).hidden = !value;

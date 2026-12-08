@@ -25,7 +25,7 @@ class AlignmentError(Exception):
 
 def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
     allowed = {
-        "max_iterations", "stable_iterations", "tolerance_mm", "max_step_mm",
+        "max_iterations", "stable_iterations", "tolerance_mm", "repeatability_mm", "max_step_mm",
         "max_total_mm", "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
         "pixel_to_xy", "image_width", "image_height", "allow_unverified_motion",
         "max_hole_offset_mm",
@@ -50,6 +50,10 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
         result[key] = float(result[key])
         if not math.isfinite(result[key]):
             raise AlignmentError(f"{key} must be finite")
+    repeatability = result["repeatability_mm"]
+    result["repeatability_mm"] = result["tolerance_mm"] / 2 if repeatability is None else float(repeatability)
+    if not math.isfinite(result["repeatability_mm"]):
+        raise AlignmentError("repeatability_mm must be finite")
     matrix = result["pixel_to_xy"]
     if isinstance(matrix, str):
         matrix = matrix.split(",")
@@ -64,6 +68,7 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     checks = [
         (1 <= result["stable_iterations"] <= result["max_iterations"] <= 50, "iteration limits"),
         (0.001 <= result["tolerance_mm"] <= 0.5, "tolerance_mm"),
+        (0.0005 <= result["repeatability_mm"] <= result["tolerance_mm"], "repeatability_mm"),
         (0.001 <= result["max_step_mm"] <= 1, "max_step_mm"),
         (result["max_step_mm"] <= result["max_total_mm"] <= 5, "max_total_mm"),
         (0.2 <= result["settle_seconds"] <= 30, "settle_seconds"),
@@ -80,6 +85,28 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     return result
 
 
+def select_representative(captures: list[tuple[str, dict[str, Any]]],
+                          options: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    a, b, c, d = options["pixel_to_xy"]
+    distances = [0.0] * len(captures)
+    for i, (_, left) in enumerate(captures):
+        for j in range(i + 1, len(captures)):
+            right = captures[j][1]
+            dx = left["center"][0] - right["center"][0]
+            dy = left["center"][1] - right["center"][1]
+            distance = math.hypot(a * dx + b * dy, c * dx + d * dy)
+            if distance >= options["repeatability_mm"]:
+                raise DetectionError("Nozzle detection is not repeatable across snapshots")
+            distances[i] += distance
+            distances[j] += distance
+    image, detection = captures[min(range(len(captures)), key=distances.__getitem__)]
+    detection = dict(detection)
+    detection["requires_confirmation"] = any(
+        result.get("requires_confirmation", False) for _, result in captures
+    )
+    return image, detection
+
+
 class UboeVaoc:
     def __init__(self, config: ConfigHelper):
         self.server = config.get_server()
@@ -94,6 +121,7 @@ class UboeVaoc:
             "max_iterations": config.getint("max_iterations", 10),
             "stable_iterations": config.getint("stable_iterations", 3),
             "tolerance_mm": config.getfloat("tolerance_mm", 0.03),
+            "repeatability_mm": config.getfloat("repeatability_mm", None),
             "max_step_mm": config.getfloat("max_step_mm", 0.5),
             "max_total_mm": config.getfloat("max_total_mm", 2),
             "settle_seconds": config.getfloat("settle_seconds", 1),
@@ -296,43 +324,54 @@ class UboeVaoc:
         await self.klippy.run_gcode("M400")
         await asyncio.sleep(options["settle_seconds"])
         before = await self.check_active(tool)
-        response = await AsyncHTTPClient().fetch(
-            HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
-                        headers={"Cache-Control": "no-cache"})
-        )
-        if len(response.body) > 20 * 1024 * 1024:
-            raise AlignmentError("Snapshot is larger than 20 MiB")
-        after = await self.check_active(tool)
-        if before["gcode_move"]["gcode_position"] != after["gcode_move"]["gcode_position"]:
-            raise AlignmentError("Printer moved during image capture")
-        variables = after["save_variables"]["variables"]
-        position = after["gcode_move"]["gcode_position"]
+        variables = before["save_variables"]["variables"]
+        position = before["gcode_move"]["gcode_position"]
         if any(abs(position[i] - float(variables[key])) > 0.0001 for i, key in
                enumerate(("idex_xcontrolpoint", "idex_ycontrolpoint", "idex_zcontrolpoint"))):
             raise AlignmentError("Tool is not at the saved VAOC control point")
-        sizes = after["save_variables"]["variables"].get("nozzle_sizes")
+        sizes = variables.get("nozzle_sizes")
         if not isinstance(sizes, (list, tuple)) or len(sizes) <= tool:
             raise AlignmentError("saved_variables.nozzle_sizes is missing for the active tool")
         nozzle = float(sizes[tool])
         if not math.isfinite(nozzle) or not 0.1 <= nozzle <= 2:
             raise AlignmentError("Invalid saved nozzle diameter")
-        image = base64.b64encode(response.body).decode("ascii")
-        result = await self.vision({
-            "operation": "detect", "image": image,
-            "pixels_per_mm": options["pixels_per_mm"],
-            "outer_diameter": options["outer_diameter_mm"],
-            "nozzle_diameter": nozzle,
-            "max_hole_offset_mm": options["max_hole_offset_mm"],
-        })
-        if "error" in result:
-            self.status["images"] = {f"T{tool}": result["preview"]}
-            raise DetectionError(f"T{tool}: {result['error']}")
-        if (result["width"], result["height"]) != (options["image_width"], options["image_height"]):
-            raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
-        current = await self.check_active(tool)
-        if (current["gcode_move"]["gcode_position"] != position
-                or current["save_variables"]["variables"] != variables):
-            raise AlignmentError("Printer position or saved variables changed during recognition")
+        captures = []
+        current = before
+        for _ in range(3):
+            self.check_abort()
+            response = await AsyncHTTPClient().fetch(
+                HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
+                            headers={"Cache-Control": "no-cache"})
+            )
+            if len(response.body) > 20 * 1024 * 1024:
+                raise AlignmentError("Snapshot is larger than 20 MiB")
+            current = await self.check_active(tool)
+            if (current["gcode_move"]["gcode_position"] != position
+                    or current["save_variables"]["variables"] != variables):
+                raise AlignmentError("Printer position or saved variables changed during capture")
+            image = base64.b64encode(response.body).decode("ascii")
+            result = await self.vision({
+                "operation": "detect", "image": image,
+                "pixels_per_mm": options["pixels_per_mm"],
+                "outer_diameter": options["outer_diameter_mm"],
+                "nozzle_diameter": nozzle,
+                "max_hole_offset_mm": options["max_hole_offset_mm"],
+            })
+            if "error" in result:
+                self.status["images"] = {f"T{tool}": result["preview"]}
+                raise DetectionError(f"T{tool}: {result['error']}")
+            if (result["width"], result["height"]) != (options["image_width"], options["image_height"]):
+                raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
+            current = await self.check_active(tool)
+            if (current["gcode_move"]["gcode_position"] != position
+                    or current["save_variables"]["variables"] != variables):
+                raise AlignmentError("Printer position or saved variables changed during recognition")
+            captures.append((image, result))
+        try:
+            image, result = select_representative(captures, options)
+        except DetectionError:
+            self.status["images"] = {f"T{tool}": captures[-1][1]["preview"]}
+            raise
         return image, result, current
 
     async def vision(self, request: dict[str, Any]):

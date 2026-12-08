@@ -76,6 +76,67 @@ cleaning, better lighting, or further detector work may be necessary. Do not
 rely on it for unattended calibration. No machine-specific calibration values
 are included.
 
+### Algorithm
+
+The following describes the experimental implementation in this checkout,
+not necessarily the version installed on a printer. It finds the sock to
+constrain the image search; it does not physically center the sock.
+
+```mermaid
+flowchart TD
+    A["Start: align existing VAOC or start VAOC"] --> B["Check printer and settings; journal original XY offsets"]
+    B --> C["Load T0 at VAOC control point; capture and detect three frames"]
+    C --> D["Load T1 at VAOC control point; capture and detect three frames"]
+    D --> E{"Both detections valid and each set repeatable?"}
+    E -- No --> F["Pause for intervention"]
+    F -- Retry --> C
+    F -- Abort --> R["Attempt to restore original offsets; leave VAOC open"]
+    E -- Yes --> G["Map T1 - T0 pixel displacement to XY; negate for correction"]
+    G --> H{"Residual below tolerance?"}
+    H -- Yes --> I{"Enough consecutive stable iterations?"}
+    I -- No --> C
+    I -- Yes --> J["Show both images for final approval"]
+    J -- Retry --> C
+    J -- Abort --> R
+    J -- Accept --> K["Accept offsets; end VAOC only in start mode"]
+    H -- No --> L["Limit correction step"]
+    L --> O{"Within cumulative safety limit?"}
+    O -- No --> R
+    O -- Yes --> M["Require operator review of detected holes and correction"]
+    M -- Retry --> C
+    M -- Abort --> R
+    M -- Approve --> N["Recheck printer state; apply correction"]
+    N --> C
+```
+
+Detection failures and frame disagreement pause the run; other errors and
+iteration or motion-limit exhaustion attempt to restore the original offsets.
+If restoration fails, the journal remains for recovery. Every correction
+requires review with the current experimental detector, even when
+`allow_unverified_motion` is enabled. A stable result also requires final
+approval; neither review proves the calibration or detection is accurate.
+
+```mermaid
+flowchart TD
+    A["Snapshot and expected nozzle diameter"] --> B["Find outer sock circle near image center"]
+    B --> C{"Circle result?"}
+    C -- Missing --> D["Try red-sock color candidate"]
+    C -- Ambiguous --> H["Reject frame and request intervention"]
+    C -- Valid --> E["Search for a partial hole circle near sock center"]
+    D -- Unique candidate --> E
+    D -- Missing or ambiguous --> H
+    E --> F["Refine hole center using radial edge contrast"]
+    F --> G{"Candidate clear and consistent with circle?"}
+    G -- No --> H
+    G -- Yes --> I["Return center with mandatory review flag"]
+    E -. "Ambiguous or missing hole" .-> H
+```
+
+For each tool, all three detections must succeed and every pair must be
+strictly closer than `repeatability_mm` in calibrated XY. The representative
+is an actual captured frame, not an averaged position. This guards
+repeatability, not systematic bias or repeatability after tool changes.
+
 ### Setup
 
 The regular installer links `uboe_vaoc.py` into Moonraker. The repository must
@@ -102,6 +163,7 @@ pixel_to_xy: <a>,<b>,<c>,<d>
 max_iterations: 10
 stable_iterations: 3
 tolerance_mm: 0.03
+# repeatability_mm: 0.015  # optional; defaults to half of tolerance_mm
 max_step_mm: 0.5
 max_total_mm: 2
 settle_seconds: 1
@@ -118,7 +180,10 @@ the two pixel-displacement-per-mm columns of matrix `S`. Invert `S` to obtain
 `pixel_to_xy`; verify both signs and axes with additional small jogs before
 use. Measure `pixels_per_mm` independently at the nozzle plane, and use the
 actual visible circular boundary for `outer_diameter_mm`. The detector allows
-the hole to be off-center by `max_hole_offset_mm`; camera tilt and perspective
+outer radii within 15% of the configured size; if the circle is incomplete,
+it can fall back to a red-sock color candidate that always requires review.
+This fallback is not applicable to all sock colors or lighting conditions.
+The detector allows the hole to be off-center by `max_hole_offset_mm`; camera tilt and perspective
 may invalidate a single scale or matrix. Recalibrate after changing the camera,
 resolution, focus, or nozzle height. The saved RatOS `nozzle_sizes` provides
 the expected hole diameter for each tool.
@@ -140,7 +205,16 @@ prompts display the review address as text; open it on the Mainsail host.
 `UBOE_AUTO_VAOC_SHOW` reopens the current prompt. Buttons are also available
 on the review page. Access requires the same Moonraker authorization and
 reverse-proxy access as other Moonraker endpoints.
+After acceptance, the page displays the completed result without action buttons.
+In align mode, VAOC is left open and must be ended using the normal VAOC
+controls when it is safe to do so.
 
+Each nozzle measurement uses three snapshots; if any pair differs by
+`repeatability_mm` or more in calibrated XY, the run pauses for intervention.
+If omitted, `repeatability_mm` defaults to half of the effective
+`tolerance_mm`. It can be configured or overridden independently, from
+0.0005 mm up to `tolerance_mm`. Determine it from repeatability
+measurements, not just from whether a run passes.
 Convergence requires consecutive measurements strictly below `tolerance_mm`.
 Corrections are limited to `max_step_mm` each and `max_total_mm` cumulatively.
 Only after explicit acceptance does the start mode end VAOC; align mode leaves
@@ -162,10 +236,9 @@ POST JSON to `/server/uboe_vaoc/start`, e.g.
 Klipper remote methods are `uboe_vaoc_auto_align`, `uboe_vaoc_auto_start`,
 and `uboe_vaoc_action`.
 
-The `allow_unverified_motion` override disables per-correction review but does
-not remove final approval. Detections with weak outer-ring support, without a
-complete hole circle, or where the two hole-detection methods disagree, always
-require per-correction review, regardless of that override.
+The experimental radial-edge hole detector always requires per-correction
+review, regardless of `allow_unverified_motion`; it has not been validated
+for autonomous corrections. Final approval is also always required.
 It is unsafe until detection and calibration have been validated on the actual
 machine; the vision edge score is not a calibrated confidence measure.
 

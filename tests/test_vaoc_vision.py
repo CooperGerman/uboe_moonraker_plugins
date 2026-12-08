@@ -64,24 +64,53 @@ class VisionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Ambiguous"):
             self.vision.choose_partial_hole(image, 20, (200, 200), 130)
 
-    def test_conflicting_complete_circle_does_not_override_hole_candidate(self):
+    def test_partial_hole_with_weak_edges_needs_stronger_contrast(self):
+        image = np.full((400, 400), 80, dtype=np.uint8)
+        cv2.circle(image, (200, 200), 29, 230, -1)
+        cv2.circle(image, (200, 200), 20, 20, -1)
+        with patch.object(self.vision, "edge_support", return_value=0.34):
+            hole = self.vision.choose_partial_hole(image, 20, (200, 200), 130)
+        self.assertAlmostEqual(hole[1], 200, delta=3)
+        self.assertAlmostEqual(hole[2], 200, delta=3)
+
+        cv2.circle(image, (200, 200), 29, 100, -1)
+        cv2.circle(image, (200, 200), 20, 40, -1)
+        with patch.object(self.vision, "edge_support", return_value=0.34):
+            with self.assertRaisesRegex(ValueError, "No sufficiently clear"):
+                self.vision.choose_partial_hole(image, 20, (200, 200), 130)
+
+    def test_radial_hole_is_stable_under_small_image_and_seed_changes(self):
+        image = np.full((400, 400), 80, dtype=np.uint8)
+        cv2.circle(image, (215, 190), 32, 230, -1)
+        cv2.circle(image, (215, 190), 20, 20, -1)
+        rng = np.random.default_rng(42)
+        centers = []
+        for seed in ((211, 188), (215, 190), (219, 192)):
+            noise = rng.integers(-2, 3, size=image.shape, dtype=np.int16)
+            noisy = np.clip(image.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+            _, x, y, _ = self.vision.choose_radial_hole(noisy, 20, seed, (200, 200), 130)
+            centers.append((x, y))
+        for x, y in centers:
+            self.assertAlmostEqual(x, 215, delta=2)
+            self.assertAlmostEqual(y, 190, delta=2)
+
+    def test_radial_hole_rejects_insufficient_contrast(self):
+        image = np.full((400, 400), 80, dtype=np.uint8)
+        with self.assertRaisesRegex(ValueError, "radial nozzle hole"):
+            self.vision.choose_radial_hole(image, 20, (200, 200), (200, 200), 130)
+
+    def test_conflicting_radial_candidate_is_rejected(self):
         image = np.full((800, 960, 3), 40, dtype=np.uint8)
         cv2.circle(image, (480, 400), 200, (170, 170, 170), -1)
         cv2.circle(image, (480, 400), 199, (240, 240, 240), 3)
         cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
-        original = self.vision.choose_circle
 
-        def incorrect_circle(gray, radius, center, search_radius, label, min_support=0.60):
-            if label == "nozzle hole":
-                return (0.95, center[0] - 60, center[1], radius)
-            return original(gray, radius, center, search_radius, label, min_support)
+        def incorrect_radial(gray, radius, seed, center, search_radius):
+            return (100, seed[0] + radius * 2, seed[1], radius)
 
-        with patch.object(self.vision, "choose_circle", side_effect=incorrect_circle):
-            result = self.vision.detect(image, 100, 4, 0.4)
-        self.assertAlmostEqual(result["center"][0], 505, delta=3)
-        self.assertAlmostEqual(result["center"][1], 390, delta=3)
-        self.assertTrue(result["requires_confirmation"])
-
+        with patch.object(self.vision, "choose_radial_hole", side_effect=incorrect_radial):
+            with self.assertRaisesRegex(ValueError, "methods disagree"):
+                self.vision.detect(image, 100, 4, 0.4)
     def test_weak_outer_ring_requires_confirmation(self):
         image = np.full((800, 960, 3), 40, dtype=np.uint8)
         cv2.circle(image, (480, 400), 200, (170, 170, 170), -1)
@@ -97,6 +126,39 @@ class VisionTests(unittest.TestCase):
             result = self.vision.detect(image, 100, 4, 0.4)
         self.assertAlmostEqual(result["center"][0], 505, delta=3)
         self.assertTrue(result["requires_confirmation"])
+
+    def test_outer_detection_rejects_smaller_inner_circle(self):
+        image = np.full((800, 960), 40, dtype=np.uint8)
+        circles = np.array([[[480, 400, 150]]], dtype=np.float32)
+        with patch.object(cv2, "HoughCircles", return_value=circles):
+            with self.assertRaisesRegex(ValueError, "outer nozzle"):
+                self.vision.choose_circle(image, 200, (480, 400), 280, "outer nozzle")
+
+    def test_red_outer_fallback_always_requires_review(self):
+        image = np.full((800, 960, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 200, (40, 40, 180), -1)
+        cv2.circle(image, (480, 400), 160, (170, 170, 170), -1)
+        cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
+        original = self.vision.choose_circle
+
+        def no_outer(gray, radius, center, search_radius, label, min_support=0.60):
+            if label == "outer nozzle":
+                raise ValueError("No sufficiently complete outer nozzle circle found")
+            return original(gray, radius, center, search_radius, label, min_support)
+
+        with patch.object(self.vision, "choose_circle", side_effect=no_outer):
+            result = self.vision.detect(image, 100, 4, 0.4)
+        self.assertAlmostEqual(result["outer"][2], 200, delta=2)
+        self.assertAlmostEqual(result["center"][0], 505, delta=3)
+        self.assertTrue(result["requires_confirmation"])
+
+    def test_ambiguous_outer_circle_is_not_overridden_by_red_fallback(self):
+        image = np.full((800, 960, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 200, (40, 40, 180), -1)
+        with patch.object(self.vision, "choose_circle",
+                          side_effect=self.vision.AmbiguousCircleError("Ambiguous outer")):
+            with self.assertRaisesRegex(ValueError, "Ambiguous outer"):
+                self.vision.detect(image, 100, 4, 0.4)
 
 
 if __name__ == "__main__":

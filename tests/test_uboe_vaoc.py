@@ -5,7 +5,7 @@ import sys
 import types
 import unittest
 from enum import IntFlag
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock, Mock, patch
 
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -31,6 +31,7 @@ spec.loader.exec_module(module)
 
 DEFAULTS = {
     "max_iterations": 4, "stable_iterations": 2, "tolerance_mm": 0.03,
+    "repeatability_mm": None,
     "max_step_mm": 0.5, "max_total_mm": 2, "settle_seconds": 1,
     "pixels_per_mm": 100, "outer_diameter_mm": 4, "pixel_to_xy": "0.01,0,0,0.01",
     "image_width": 960, "image_height": 800, "allow_unverified_motion": False,
@@ -59,12 +60,24 @@ class SettingsTests(unittest.TestCase):
     def test_overrides_and_invalid_safety_values(self):
         opts = module.parse_settings(DEFAULTS, {"tolerance_mm": "0.02", "stable_iterations": "3"})
         self.assertEqual(opts["tolerance_mm"], 0.02)
+        self.assertEqual(opts["repeatability_mm"], 0.01)
         self.assertEqual(opts["stable_iterations"], 3)
         for overrides in ({"max_step_mm": 2}, {"pixel_to_xy": "1,0,0,0"},
                           {"tolerance_mm": "nan"}, {"stable_iterations": 5},
+                          {"repeatability_mm": "nan"}, {"repeatability_mm": 0.04},
+                          {"repeatability_mm": 0},
                           {"allow_unverified_motion": "perhaps"}, {"unknown": 1}):
             with self.subTest(overrides=overrides), self.assertRaises((module.AlignmentError, ValueError)):
                 module.parse_settings(DEFAULTS, overrides)
+
+    def test_explicit_repeatability_is_independent_and_strict(self):
+        opts = module.parse_settings(DEFAULTS, {"repeatability_mm": 0.02})
+        self.assertEqual(opts["tolerance_mm"], 0.03)
+        captures = [("a", {"center": [0, 0]}), ("b", {"center": [1.9, 0]})]
+        module.select_representative(captures, opts)
+        captures[1][1]["center"] = [2, 0]
+        with self.assertRaisesRegex(module.DetectionError, "not repeatable"):
+            module.select_representative(captures, opts)
 
 
 class AlignmentTests(unittest.IsolatedAsyncioTestCase):
@@ -79,6 +92,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.database.delete_item = AsyncMock()
         self.component.status = {"state": "starting"}
         self.component.review_url = "/server/uboe_vaoc/review"
+        self.component.snapshot_url = "http://127.0.0.1/snapshot"
         self.component.original = None
         self.component.decision = asyncio.Queue(maxsize=1)
         self.component.action_pending = False
@@ -132,6 +146,35 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertEqual(self.component.status["state"], "aborted")
         self.assertFalse(any("CORRECT" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_capture_rejects_nonrepeatable_nozzle_centers(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.vision = AsyncMock(side_effect=[
+            {"center": [480, 400], "width": 960, "height": 800, "preview": "first"},
+            {"center": [482, 400], "width": 960, "height": 800, "preview": "second"},
+            {"center": [480, 400], "width": 960, "height": 800, "preview": "third"},
+        ])
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "not repeatable"):
+                await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(http.fetch.await_count, 3)
+        self.assertEqual(self.component.status["images"], {"T0": "third"})
+
+    async def test_capture_keeps_a_real_frame_and_propagates_review(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.vision = AsyncMock(side_effect=[
+            {"center": [480, 400], "width": 960, "height": 800},
+            {"center": [481, 400], "width": 960, "height": 800, "requires_confirmation": True},
+            {"center": [481, 400], "width": 960, "height": 800},
+        ])
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            _, result, _ = await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(result["center"], [481, 400])
+        self.assertTrue(result["requires_confirmation"])
 
     async def test_partial_detection_requires_review_even_when_unverified_motion_enabled(self):
         self.component.capture = AsyncMock(side_effect=[
