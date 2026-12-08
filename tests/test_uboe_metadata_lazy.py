@@ -107,6 +107,30 @@ class LazyExtrusionPointsTests(unittest.IsolatedAsyncioTestCase):
 			component.release_extrusion_sample_points(path.name)
 			self.assertEqual(component._extrusion_points_cache, {})
 
+	def test_stale_reference_rescans_and_returns_refreshed_location(self):
+		with tempfile.TemporaryDirectory() as temp_dir:
+			path = self._write_gcode(pathlib.Path(temp_dir))
+			_points, reference = (
+				uboe_metadata.extract_extrusion_sample_points_with_reference(
+					str(path)
+				)
+			)
+			original_offset = reference["offset"]
+			path.write_bytes(b"; inserted line\n" + path.read_bytes())
+
+			points, refreshed = (
+				uboe_metadata.load_extrusion_sample_points_from_reference(
+					str(path), reference
+				)
+			)
+
+			self.assertEqual(len(points), 2)
+			self.assertGreater(refreshed["offset"], original_offset)
+			self.assertEqual(
+				refreshed["file_size"],
+				path.stat().st_size,
+			)
+
 
 if __name__ == "__main__":
 	unittest.main()

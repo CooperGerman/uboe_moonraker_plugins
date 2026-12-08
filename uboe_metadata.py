@@ -6,6 +6,7 @@
 # without patching moonraker's file_manager/metadata.py subprocess script.
 from __future__ import annotations
 import sys
+import os
 import re
 import json
 import logging
@@ -13,6 +14,7 @@ import asyncio
 import pathlib
 import argparse
 import functools
+import time
 from packaging.version import Version
 from typing import TYPE_CHECKING, Any, Dict, List, Optional, Tuple
 
@@ -164,7 +166,11 @@ class UboeMetadata:
             str, Tuple[Dict[str, Any], ExtrusionPoints]
         ] = {}
         self._extrusion_points_loads: Dict[
-            str, Tuple[Dict[str, Any], asyncio.Future[ExtrusionPoints]]
+            str,
+            Tuple[
+                Dict[str, Any],
+                asyncio.Future[Tuple[ExtrusionPoints, Dict[str, Any]]],
+            ],
         ] = {}
 
     @staticmethod
@@ -175,6 +181,8 @@ class UboeMetadata:
             "count",
             "offset",
             "length",
+            "file_size",
+            "mtime_ns",
             "uuid",
             "modified",
         )
@@ -206,33 +214,63 @@ class UboeMetadata:
 
         pending = self._extrusion_points_loads.get(fname)
         if pending is not None and pending[0] == signature:
-            return await asyncio.shield(pending[1])
+            points, _reference = await asyncio.shield(pending[1])
+            return points
 
         gc_path = pathlib.Path(self.file_manager.get_directory()).joinpath(fname)
         loop = asyncio.get_running_loop()
         task = loop.run_in_executor(
             None,
             functools.partial(
-                extract_extrusion_sample_points_from_reference,
+                load_extrusion_sample_points_from_reference,
                 str(gc_path),
                 signature,
             ),
         )
         self._extrusion_points_loads[fname] = (signature, task)
         try:
-            points = await asyncio.shield(task)
-            if len(points) != expected_count:
-                raise ValueError(
-                    f"Extrusion sample point count changed while loading {fname}"
-                )
+            points, loaded_reference = await asyncio.shield(task)
+            if len(points) != expected_count and loaded_reference == signature:
+                raise ValueError(f"Extrusion sample point count changed in {fname}")
+            loaded_signature = self._reference_signature(loaded_reference)
             current = self._extrusion_points_loads.get(fname)
             if current is not None and current[1] is task:
-                self._extrusion_points_cache[fname] = (signature, points)
+                if loaded_signature != signature:
+                    loaded_reference = self._update_extrusion_points_reference(
+                        fname, signature, loaded_reference
+                    )
+                    loaded_signature = self._reference_signature(loaded_reference)
+                self._extrusion_points_cache[fname] = (loaded_signature, points)
             return points
         finally:
             current = self._extrusion_points_loads.get(fname)
             if current is not None and current[1] is task:
                 self._extrusion_points_loads.pop(fname, None)
+
+    def _update_extrusion_points_reference(
+        self,
+        fname: str,
+        expected_signature: Dict[str, Any],
+        reference: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        storage = self.file_manager.get_metadata_storage()
+        metadata = storage.get(fname)
+        if not metadata:
+            return reference
+        current_reference = metadata.get(EXTRUSION_POINTS_REF_FIELD)
+        if (
+            not isinstance(current_reference, dict)
+            or self._reference_signature(current_reference) != expected_signature
+        ):
+            return reference
+        updated_reference = dict(reference)
+        updated_reference["uuid"] = metadata.get("uuid")
+        updated_reference["modified"] = metadata.get("modified")
+        updated = dict(metadata)
+        updated[EXTRUSION_POINTS_REF_FIELD] = updated_reference
+        storage.insert(fname, updated)
+        logging.info(f"UboeMetadata: Refreshed the sample point reference for {fname}.")
+        return updated_reference
 
     def release_extrusion_sample_points(self, fname: Optional[str] = None) -> None:
         """Release active-print data without waiting on background tasks."""
@@ -380,6 +418,7 @@ def extract_extrusion_sample_points_with_reference(
     marker_offset = 0
     try:
         with open(gc_path, "rb") as gcode_file:
+            initial_stat = os.fstat(gcode_file.fileno())
             line_offset = 0
             for line in gcode_file:
                 if not executable_block_end_found:
@@ -391,9 +430,15 @@ def extract_extrusion_sample_points_with_reference(
                         marker_match = match
                         marker_offset = line_offset + match.start(1)
                 line_offset += len(line)
+            final_stat = os.fstat(gcode_file.fileno())
     except OSError:
         raise OSError(f"Unable to read GCode file: {gc_path}")
 
+    if (
+        initial_stat.st_size != final_stat.st_size
+        or initial_stat.st_mtime_ns != final_stat.st_mtime_ns
+    ):
+        raise ValueError(f"GCode file changed while reading {gc_path}")
     if not executable_block_end_found:
         raise ValueError(f"No ; EXECUTABLE_BLOCK_END marker found in {gc_path}")
     if marker_match is None:
@@ -410,6 +455,8 @@ def extract_extrusion_sample_points_with_reference(
         "count": len(points),
         "offset": marker_offset,
         "length": len(payload),
+        "file_size": final_stat.st_size,
+        "mtime_ns": final_stat.st_mtime_ns,
     }
     return points, reference
 
@@ -431,6 +478,19 @@ def extract_extrusion_sample_points_from_reference(
         raise ValueError("Invalid extrusion sample point reference location")
 
     try:
+        file_stat = os.stat(gc_path)
+        expected_size = reference.get("file_size")
+        expected_mtime = reference.get("mtime_ns")
+        if (
+            expected_size is not None
+            and int(file_stat.st_size) != int(expected_size)
+        ):
+            raise ValueError("G-code size changed after reference creation")
+        if (
+            expected_mtime is not None
+            and int(file_stat.st_mtime_ns) != int(expected_mtime)
+        ):
+            raise ValueError("G-code modification time changed after reference creation")
         with open(gc_path, "rb") as gcode_file:
             gcode_file.seek(offset)
             payload = gcode_file.read(length)
@@ -439,6 +499,32 @@ def extract_extrusion_sample_points_from_reference(
     if len(payload) != length:
         raise ValueError(f"Extrusion sample point payload is truncated in {gc_path}")
     return _parse_sample_points_payload(payload, gc_path)
+
+
+def load_extrusion_sample_points_from_reference(
+    gc_path: str, reference: Dict[str, Any]
+) -> Tuple[ExtrusionPoints, Dict[str, Any]]:
+    """Use a direct lookup, falling back to a rescan after file changes."""
+    try:
+        points = extract_extrusion_sample_points_from_reference(gc_path, reference)
+        if len(points) != int(reference["count"]):
+            raise ValueError("Extrusion sample point count changed")
+        return points, reference
+    except (OSError, ValueError, KeyError, TypeError):
+        for attempt in range(3):
+            try:
+                points, refreshed_reference = (
+                    extract_extrusion_sample_points_with_reference(gc_path)
+                )
+            except (OSError, ValueError) as err:
+                if attempt < 2:
+                    time.sleep(0.05)
+                    continue
+                raise
+            refreshed_reference["uuid"] = reference.get("uuid")
+            refreshed_reference["modified"] = reference.get("modified")
+            return points, refreshed_reference
+        raise RuntimeError("Unable to rescan extrusion sample points")
 
 
 def extract_extrusion_sample_points(gc_path: str) -> ExtrusionPoints:
