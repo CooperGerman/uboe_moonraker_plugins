@@ -209,6 +209,13 @@ After acceptance, the page displays the completed result without action buttons.
 In align mode, VAOC is left open and must be ended using the normal VAOC
 controls when it is safe to do so.
 
+To display the review page inside Mainsail's webcam panel, add a webcam in
+Interface Settings → Webcams with service **HTML Iframe**, stream URL
+`/server/uboe_vaoc/review`, and an empty snapshot URL. Select it from the
+webcam panel's menu; the embedded page may need scrolling. This creates a
+Moonraker webcam entry, but it is not a camera and cannot provide snapshots
+for timelapses. Mainsail prompts do not automatically open the panel.
+
 Each nozzle measurement uses three snapshots; if any pair differs by
 `repeatability_mm` or more in calibrated XY, the run pauses for intervention.
 If omitted, `repeatability_mm` defaults to half of the effective
