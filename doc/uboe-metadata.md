@@ -12,10 +12,12 @@ Enable it with:
 ```
 
 Sample point extraction expects a `UBOE_EXTRUSION_SAMPLE_POINTS` JSON footer
-after `; EXECUTABLE_BLOCK_END`, produced by an external slicer post-processing
-script. That script is not included in this repository. At least two points
-are required for successful enrichment. Without valid points, dependent
-pre-print preparation reports an error. Check `moonraker.log` for details.
+after `; EXECUTABLE_BLOCK_END`. Install and enable the
+[Uboe Extrusion Samples OrcaSlicer plugin](https://cloud.orcaslicer.com/p/35fa38b7824f)
+to add sample points when exporting or sending G-code. The plugin is not
+included in this repository. At least two points are required for successful
+enrichment. Without valid points, dependent pre-print preparation reports an
+error. Check `moonraker.log` for details.
 
 Newly processed files store an `extrusion_sample_points_ref` descriptor rather
 than the entire list in Moonraker metadata. Points are loaded asynchronously
