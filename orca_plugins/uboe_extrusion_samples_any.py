@@ -6,7 +6,7 @@
 # name = "Uboe Extrusion Samples"
 # description = "Adds extrusion sample points to exported G-code for Uboe spool analysis."
 # author = "Uboe S.A.S"
-# version = "1.0.1"
+# version = "1.0.2"
 # ///
 # Copyright 2025 Uboe S.A.S.
 # SPDX-License-Identifier: MIT
