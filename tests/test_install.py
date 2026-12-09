@@ -1,0 +1,79 @@
+import os
+import pathlib
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+class InstallTests(unittest.TestCase):
+    def setUp(self):
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        root = pathlib.Path(self.temporary.name)
+        self.home = root / "home"
+        self.checkout = root / "checkout"
+        (self.home / "moonraker/moonraker/components").mkdir(parents=True)
+        (self.home / "moonraker/.git/info").mkdir(parents=True)
+        (self.home / "moonraker/.git/info/exclude").touch()
+        (self.home / "printer_data/config").mkdir(parents=True)
+        (self.checkout / "config").mkdir(parents=True)
+        shutil.copy(ROOT / "install.sh", self.checkout / "install.sh")
+        shutil.copy(ROOT / "config/uboe_vaoc.cfg", self.checkout / "config/uboe_vaoc.cfg")
+        (self.checkout / "uboe_vaoc.py").touch()
+
+    def install(self):
+        return subprocess.run(
+            ["bash", str(self.checkout / "install.sh")],
+            env={**os.environ, "HOME": str(self.home)},
+            capture_output=True, text=True,
+        )
+
+    def set_destination(self, value):
+        config = self.home / ".config/uboe-moonraker-plugins/vaoc-config-path"
+        config.parent.mkdir(parents=True, exist_ok=True)
+        config.write_text(value, encoding="utf-8")
+
+    def test_default_and_repeated_install(self):
+        destination = self.home / "printer_data/config/uboe_vaoc.cfg"
+        for _ in range(2):
+            result = self.install()
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue(destination.is_symlink())
+            self.assertEqual(destination.resolve(), self.checkout / "config/uboe_vaoc.cfg")
+        self.assertFalse((destination.parent / "printer.cfg").exists())
+
+    def test_configured_destination_preserves_existing_file_and_dangling_link(self):
+        destination = self.home / "printer_data/config/custom vaoc.cfg"
+        self.set_destination(f"{destination}\n")
+        destination.write_text("custom", encoding="utf-8")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(destination.read_text(encoding="utf-8"), "custom")
+        self.assertIn("preserving existing", result.stderr)
+        destination.unlink()
+        destination.symlink_to(self.home / "missing")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(os.readlink(destination), str(self.home / "missing"))
+        self.assertIn("preserving existing", result.stderr)
+        destination.unlink()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(destination.resolve(), self.checkout / "config/uboe_vaoc.cfg")
+
+    def test_invalid_or_missing_destination_directory_fails(self):
+        for value in ("relative.cfg\n", "/one\n/two\n", f"{self.home}/missing/vaoc.cfg\n"):
+            with self.subTest(value=value):
+                self.set_destination(value)
+                result = self.install()
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Error:", result.stderr)
+                self.assertFalse((self.home / "moonraker/moonraker/components/uboe_vaoc.py").exists())
+
+
+if __name__ == "__main__":
+    unittest.main()

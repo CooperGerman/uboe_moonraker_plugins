@@ -35,7 +35,9 @@ cd uboe_moonraker_plugins
 Alternatively, run `make setup` in the clone. The installer links root Python
 files into `~/moonraker/moonraker/components` and installs `requirements.txt`
 in `~/moonraker-env`. Keep the checkout in place: VAOC also uses files from
-its `tools/` and `web/` directories.
+its `tools/` and `web/` directories. The installer also links the VAOC Klipper
+config; see the [VAOC guide](doc/uboe-vaoc.md#setup) for choosing its location
+and adding the include.
 
 For Moonraker update management, add:
 

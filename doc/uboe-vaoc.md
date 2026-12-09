@@ -74,9 +74,28 @@ The regular installer links `uboe_vaoc.py` into Moonraker. The repository must
 remain at that location because the component also reads its `tools/` worker
 and `web/` review page. Install OpenCV and NumPy for the interpreter selected
 by `vision_python` (for example, Debian's `python3-opencv` and `python3-numpy`);
-the Moonraker virtualenv does not itself need OpenCV. Include
-[`config/uboe_vaoc.cfg`](../config/uboe_vaoc.cfg) in the Klipper configuration after the RatOS VAOC macros,
-then restart Klipper and Moonraker after configuring them.
+the Moonraker virtualenv does not itself need OpenCV.
+
+The installer links [`config/uboe_vaoc.cfg`](../config/uboe_vaoc.cfg) to
+`~/printer_data/config/uboe_vaoc.cfg` by default. To choose another destination,
+create `~/.config/uboe-moonraker-plugins/vaoc-config-path` before running the
+installer, containing exactly one **absolute file path** on one line. The
+destination's parent directory must already exist. For example:
+
+```text
+/home/example/printer_data/config/custom/uboe_vaoc.cfg
+```
+
+Existing files and symlinks are preserved, not replaced. If the destination
+already exists and is not the expected link, the installer warns; check the
+file manually for updates, including safety changes. A correctly linked file
+tracks updates in the repository. Changing the destination does not remove
+older links or includes.
+
+Add the corresponding `[include ...]` to the Klipper configuration yourself,
+after the RatOS VAOC macros. Do not include the same macros twice (including
+through a wildcard). Configure the Moonraker component separately below, then
+restart Klipper and Moonraker when safe.
 
 Add a section to Moonraker's configuration, replacing **all** calibration
 placeholders with measured values:
