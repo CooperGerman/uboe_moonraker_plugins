@@ -135,7 +135,7 @@ overrides. Re-run the installer when upgrading to add the archive helper, then
 restart Moonraker when safe.
 
 To also upload to Nextcloud, set `snapshot_archive_backend: nextcloud` and
-`snapshot_archive_credentials` to a private JSON file:
+`snapshot_archive_credentials` to a private JSON file (default location ~/.config/uboe-vaoc/nextcloud.json):
 
 ```json
 {"share_url": "https://nextcloud.example/s/SHARETOKEN", "share_password": "optional"}
