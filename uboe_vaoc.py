@@ -961,8 +961,11 @@ class UboeVaoc:
         captures = []
         current = before
         sample = 1
+        attempt = 0
+        ring_recaptures = 0
         while sample <= 3:
             self.check_abort()
+            attempt += 1
             response = await AsyncHTTPClient().fetch(
                 HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
                             headers={"Cache-Control": "no-cache"})
@@ -974,6 +977,7 @@ class UboeVaoc:
                     "iteration": self.status.get("iteration"),
                     "tool": f"T{tool}",
                     "sample": sample,
+                    "capture_attempt": attempt,
                     "nozzle_diameter_mm": nozzle,
                     "position": position,
                     "settings": options,
@@ -993,6 +997,12 @@ class UboeVaoc:
                 "max_hole_offset_mm": options["max_hole_offset_mm"],
             })
             if "error" in result:
+                if result.get("error_code") == "outer_not_found" and ring_recaptures < 2:
+                    ring_recaptures += 1
+                    self.set_status("running", f"T{tool} outer ring not found; recapturing ({ring_recaptures}/2).",
+                                    images={})
+                    await asyncio.sleep(0.25)
+                    continue
                 self.status["images"] = {f"T{tool}": result["preview"]}
                 raise DetectionError(f"T{tool}: {result['error']}")
             if options["full_auto"]:

@@ -1175,6 +1175,79 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["center"], [481, 400])
         self.assertTrue(result["requires_confirmation"])
 
+    async def test_missing_ring_recaptures_twice_without_motion(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        missing = {"error": "No outer ring", "error_code": "outer_not_found", "preview": "image"}
+        found = {"center": [480, 400], "width": 960, "height": 800}
+        self.component.vision = AsyncMock(side_effect=[missing, missing, found, found, found])
+        self.component.archive = Mock(store=AsyncMock())
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(http.fetch.await_count, 5)
+        self.assertEqual(self.component.klippy.run_gcode.await_count, 1)
+        self.assertEqual(self.component.klippy.run_gcode.await_args.args[0], "M400")
+        metadata = [call.args[1] for call in self.component.archive.store.await_args_list]
+        self.assertEqual([item["sample"] for item in metadata], [1, 1, 1, 2, 3])
+        self.assertEqual([item["capture_attempt"] for item in metadata], [1, 2, 3, 4, 5])
+
+    async def test_missing_ring_recapture_limit_does_not_apply_to_ambiguity(self):
+        http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
+        missing = {"error": "No outer ring", "error_code": "outer_not_found", "preview": "image"}
+        options = module.parse_settings(DEFAULTS, {})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            self.component.vision = AsyncMock(return_value=missing)
+            with self.assertRaisesRegex(module.DetectionError, "No outer ring"):
+                await self.component.capture(0, options)
+            self.assertEqual(http.fetch.await_count, 3)
+            http.fetch.reset_mock()
+            self.component.vision = AsyncMock(return_value={"error": "Ambiguous outer circles", "preview": "image"})
+            with self.assertRaisesRegex(module.DetectionError, "Ambiguous"):
+                await self.component.capture(0, options)
+            self.assertEqual(http.fetch.await_count, 1)
+
+    async def test_missing_ring_recapture_does_not_bypass_repeatability(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        missing = {"error": "No outer ring", "error_code": "outer_not_found", "preview": "image"}
+        found = {"center": [480, 400], "width": 960, "height": 800, "preview": "image"}
+        self.component.vision = AsyncMock(side_effect=[missing, found, {**found, "center": [482, 400]}, found])
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "not repeatable"):
+                await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(http.fetch.await_count, 4)
+
+    async def test_missing_ring_recaptures_are_bounded_across_all_samples(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        missing = {"error": "No outer ring", "error_code": "outer_not_found", "preview": "image"}
+        found = {"center": [480, 400], "width": 960, "height": 800, "preview": "image"}
+        self.component.vision = AsyncMock(side_effect=[missing, found, missing, found, missing])
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "No outer ring"):
+                await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(http.fetch.await_count, 5)
+
+    async def test_abort_during_missing_ring_recapture_stops_capture(self):
+        http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
+        self.component.vision = AsyncMock(return_value={
+            "error": "No outer ring", "error_code": "outer_not_found", "preview": "image",
+        })
+
+        async def abort_on_recapture(delay):
+            if delay == 0.25:
+                await self.component.action("abort")
+
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", side_effect=abort_on_recapture):
+            with self.assertRaises(module.AbortRequested):
+                await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
+        self.assertEqual(http.fetch.await_count, 1)
+
     async def test_capture_waits_at_least_two_seconds_and_honors_longer_setting(self):
         response = Mock(body=b"snapshot")
         http = Mock(fetch=AsyncMock(return_value=response))

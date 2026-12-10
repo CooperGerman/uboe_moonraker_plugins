@@ -288,6 +288,9 @@ do not automatically open the panel.
 
 Each nozzle measurement uses three snapshots; if any pair differs by
 `repeatability_mm` or more in calibrated XY, the run pauses for intervention.
+If the ring is missing, up to two additional snapshots are taken without moving;
+ambiguous detections still stop immediately and all three accepted snapshots
+must pass the same repeatability check.
 The intervention message reports the tool, maximum measured frame-to-frame
 spread, and the configured limit; a visually plausible individual frame does
 not establish repeatability.

@@ -14,6 +14,10 @@ class AmbiguousCircleError(ValueError):
     pass
 
 
+class OuterNotFoundError(ValueError):
+    pass
+
+
 def decode_image(data):
     image = cv2.imdecode(
         np.frombuffer(base64.b64decode(data, validate=True), dtype=np.uint8),
@@ -33,13 +37,15 @@ def edge_support(edges, circle):
     return float(np.count_nonzero(edges[ys[valid], xs[valid]])) / len(angles)
 
 
-def choose_circle(gray, radius, center, search_radius, label, min_support=0.60, targeted=False):
+def choose_circle(gray, radius, center, search_radius, label, min_support=0.60, targeted=False,
+                  proposal_threshold=None):
     blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
     edges = cv2.Canny(blurred, 50, 140)
     edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8))
     circles = cv2.HoughCircles(
         blurred, cv2.HOUGH_GRADIENT, dp=1, minDist=max(radius * 0.6, 8),
-        param1=100, param2=max(12, min(25 if targeted else 35, radius * 0.35)),
+        param1=100, param2=max(12, min(proposal_threshold if proposal_threshold is not None
+                           else 25 if targeted else 35, radius * 0.35)),
         minRadius=max(3, int(radius * (0.85 if targeted else 0.75))),
         maxRadius=max(4, int(radius * (1.15 if targeted else 1.25))),
     )
@@ -200,14 +206,24 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
     except AmbiguousCircleError:
         raise
     except ValueError:
-        try:
-            outer = choose_circle(gray, outer_radius, center, outer_search,
-                                  "outer nozzle", min_support=0.55, targeted=True)
-            outer_method = "targeted_circle"
-        except AmbiguousCircleError:
-            raise
-        except ValueError:
-            outer = choose_saturated_outer(small, outer_radius, center, outer_search)
+        for threshold in (25, 20):
+            try:
+                outer = choose_circle(gray, outer_radius, center, outer_search,
+                                      "outer nozzle", min_support=0.55, targeted=True,
+                                      proposal_threshold=threshold)
+                outer_method = "targeted_circle"
+                break
+            except AmbiguousCircleError:
+                raise
+            except ValueError:
+                continue
+        else:
+            try:
+                outer = choose_saturated_outer(small, outer_radius, center, outer_search)
+            except AmbiguousCircleError:
+                raise
+            except ValueError as exc:
+                raise OuterNotFoundError("No sufficiently supported outer ring found by edge or color searches") from exc
             outer_method = "saturated_color"
     _, ox, oy, outer_r = outer
     ox, oy, outer_r = ox / scale, oy / scale, outer_r / scale
@@ -335,6 +351,8 @@ def main():
         try:
             result = detect(image, request["pixels_per_mm"], request["outer_diameter"],
                             request["nozzle_diameter"], request["max_hole_offset_mm"])
+        except OuterNotFoundError as exc:
+            result = {"error": str(exc), "error_code": "outer_not_found"}
         except ValueError as exc:
             result = {"error": str(exc)}
         result["preview"] = preview(image, result if "center" in result else None)
