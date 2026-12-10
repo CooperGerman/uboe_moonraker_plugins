@@ -20,6 +20,7 @@
         .review-stage { display: grid; grid-template-columns: minmax(150px, 190px) minmax(0, 1fr); gap: 1rem; align-items: start; margin-top: 1rem; }
         #session-actions, #actions { display: flex; flex-direction: column; align-items: stretch; gap: .5rem; margin: .5rem 0 1rem; }
         .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 1rem; }
+        .images figure { width: 100%; max-width: 360px; }
         .calibration-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 1rem; }
         .live-camera { margin: 0; width: 100%; }
         .live-camera canvas { display: block; width: 100%; aspect-ratio: 1; background: #17191c; }
@@ -99,8 +100,8 @@
         const liveCanvas = document.getElementById('live-canvas');
         const liveContext = liveCanvas.getContext('2d');
         let liveActive = false;
-        let liveFrame = 0;
-        let lastLiveDraw = 0;
+        let liveTimer = 0;
+        let liveTimeout = 0;
         let lastState = null;
         let renderedButtonsKey = null;
         let renderedSessionKey = null;
@@ -204,9 +205,9 @@
             }
         }
 
-        function drawLiveFrame(timestamp) {
+        function drawLiveFrame() {
             if (!liveActive) return;
-            if (timestamp - lastLiveDraw >= 100 && liveSource.naturalWidth && liveSource.naturalHeight) {
+            if (liveSource.naturalWidth && liveSource.naturalHeight) {
                 const size = liveCanvas.width;
                 const matrix = window.livePixelToXY;
                 const calibration = window.liveCalibration;
@@ -241,9 +242,18 @@
                     liveContext.drawImage(liveSource, (size - width) / 2, (size - height) / 2, width, height);
                     document.getElementById('live-note').textContent = 'No stored camera transform; showing the raw camera orientation.';
                 }
-                lastLiveDraw = timestamp;
             }
-            liveFrame = requestAnimationFrame(drawLiveFrame);
+        }
+
+        function requestLiveFrame() {
+            if (!liveActive) return;
+            clearTimeout(liveTimer);
+            clearTimeout(liveTimeout);
+            liveTimeout = setTimeout(() => {
+                liveSource.removeAttribute('src');
+                showLiveError();
+            }, 5000);
+            liveSource.src = `/webcam/?action=snapshot&time=${Date.now()}`;
         }
 
         function updateLiveCamera(state) {
@@ -252,31 +262,33 @@
             document.getElementById('live-caption').textContent = window.livePixelToXY
                 ? 'Live nozzle camera, machine +X right / +Y up'
                 : 'Live nozzle camera, raw orientation until calibration is measured';
-            if (!liveSource.getAttribute('src')) {
-                liveSource.crossOrigin = 'anonymous';
-                liveSource.src = '/webcam/?action=stream';
-            }
             if (!liveActive) {
+                liveSource.crossOrigin = 'anonymous';
                 liveActive = true;
-                lastLiveDraw = 0;
-                liveFrame = requestAnimationFrame(drawLiveFrame);
+                requestLiveFrame();
             }
         }
 
-        liveSource.addEventListener('error', () => {
+        function showLiveError() {
+            clearTimeout(liveTimer);
+            clearTimeout(liveTimeout);
             liveContext.setTransform(1, 0, 0, 1, 0, 0);
             liveContext.fillStyle = '#17191c';
             liveContext.fillRect(0, 0, liveCanvas.width, liveCanvas.height);
-            document.getElementById('live-note').textContent = 'Live camera unavailable. Check the Mainsail webcam stream.';
+            document.getElementById('live-note').textContent = 'Live camera unavailable. Check the Mainsail webcam snapshot.';
             document.getElementById('live-retry').hidden = false;
-        });
+        }
+        liveSource.addEventListener('error', showLiveError);
         liveSource.addEventListener('load', () => {
+            clearTimeout(liveTimeout);
             document.getElementById('live-retry').hidden = true;
+            drawLiveFrame();
+            liveTimer = setTimeout(requestLiveFrame, 1000);
         });
         document.getElementById('live-retry').addEventListener('click', () => {
             document.getElementById('live-note').textContent = 'Connecting to camera...';
             document.getElementById('live-retry').hidden = true;
-            liveSource.src = `/webcam/?action=stream&retry=${Date.now()}`;
+            requestLiveFrame();
         });
 
         async function update() {

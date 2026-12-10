@@ -86,6 +86,17 @@ different destination; existing customized files are preserved. Add an include
 for the chosen file to the Klipper configuration after the RatOS VAOC macros,
 then restart Klipper and Moonraker when safe after configuring them.
 
+When the four existing StealthBurner white effects `sbl_set_logo_leds`,
+`sbl_set_nozzle_leds`, `sbr_set_logo_leds`, and `sbr_set_nozzle_leds` are
+configured, the plugin enables them for VAOC and temporarily pauses the
+corresponding rainbow effects. It restores their prior enabled states when
+the plugin ends the VAOC session. Aborting alignment leaves VAOC and the
+lighting active until the session is ended. Other LED effects, including error
+effects, are not stopped and may still affect the displayed color. If the
+white effects are unavailable, VAOC reports that lighting was not changed.
+Ending VAOC outside the plugin bypasses its lighting cleanup; after a safe
+manual exit, `_UBOE_VAOC_LIGHTS ENABLE=0` restores the remembered states.
+
 Add a section to Moonraker's configuration, replacing **all** calibration
 placeholders with measured values:
 
@@ -227,8 +238,9 @@ transform and return to the values in `moonraker.conf`. This does not change
 nozzle offsets or delete archived snapshots. Discard is unavailable while an
 alignment, calibration, or recovery operation is active.
 
-The review page shows a live feed through Mainsail's same-origin
-`/webcam/?action=stream` proxy when the stream is available.
+The review page refreshes its live preview about once per second using
+Mainsail's same-origin `/webcam/?action=snapshot` proxy. This preview is
+independent of the snapshots used for detection.
 When a stored transform is available, the canvas presents machine +X to the
 right and +Y upward. This transform is display-only; archived and detector
 snapshots remain in their original camera orientation. The camera cover may be

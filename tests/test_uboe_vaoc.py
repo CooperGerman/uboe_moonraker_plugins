@@ -147,6 +147,61 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(commands, ["_UBOE_VAOC_GUARDED_CALIBRATION_JOG", followup])
             self.assertEqual(calls, [])
 
+    def test_vaoc_lighting_preserves_existing_white_effect_states(self):
+        from jinja2 import Environment
+
+        config = (ROOT / "config" / "uboe_vaoc.cfg").read_text()
+        section = config.split("[gcode_macro _UBOE_VAOC_LIGHTS]", 1)[1].split("\n[gcode_macro ", 1)[0]
+        template = Environment('{%', '%}', '{', '}').from_string(section.split("gcode:", 1)[1])
+        state = {"active": False, "sbl_logo": False, "sbr_logo": False,
+                 "sbl_nozzle": False, "sbr_nozzle": False,
+                 "sbl_rainbow": False, "sbr_rainbow": False}
+        printer = {"gcode_macro _UBOE_VAOC_LIGHTS": state}
+        for side in ("sbl", "sbr"):
+            for part in ("logo", "nozzle"):
+                printer[f"led_effect {side}_set_{part}_leds"] = {"enabled": side == "sbl"}
+            printer[f"led_effect {side}_rainbow"] = {"enabled": side == "sbl"}
+        start = template.render(printer=printer, params={"ENABLE": 1})
+        self.assertIn("VARIABLE=sbl_logo VALUE=1", start)
+        self.assertIn("VARIABLE=sbr_nozzle VALUE=0", start)
+        self.assertIn("SET_LED_EFFECT EFFECT=sbr_set_nozzle_leds", start)
+        self.assertIn("VARIABLE=sbl_rainbow VALUE=1", start)
+        self.assertIn("SET_LED_EFFECT EFFECT=sbl_rainbow STOP=1", start)
+        self.assertNotIn("STOP_LED_EFFECTS", start)
+        state.update(active=True, sbl_logo=True, sbl_nozzle=True, sbl_rainbow=True)
+        stop = template.render(printer=printer, params={"ENABLE": 0})
+        self.assertIn("SET_LED_EFFECT EFFECT=sbr_set_nozzle_leds STOP=1", stop)
+        self.assertNotIn("SET_LED_EFFECT EFFECT=sbl_set_nozzle_leds STOP=1", stop)
+        self.assertIn("SET_LED_EFFECT EFFECT=sbl_rainbow\n", stop)
+        self.assertIn("SET_LED_EFFECT EFFECT=sbr_rainbow STOP=1", stop)
+        self.assertNotIn("STOP_LED_EFFECTS", stop)
+
+        again = template.render(printer=printer, params={"ENABLE": 1})
+        self.assertNotIn("SET_GCODE_VARIABLE", again)
+        self.assertIn("SET_LED_EFFECT EFFECT=sbr_set_logo_leds", again)
+
+        missing = template.render(printer={"gcode_macro _UBOE_VAOC_LIGHTS": state}, params={"ENABLE": 1})
+        self.assertIn("white LED effects are not configured", missing)
+        self.assertNotIn("SET_LED_EFFECT", missing)
+
+    def test_vaoc_lighting_hooks_follow_guarded_session_and_tool_operations(self):
+        config = (ROOT / "config" / "uboe_vaoc.cfg").read_text()
+
+        def commands(name):
+            section = config.split(f"[gcode_macro {name}]", 1)[1].split("\n[gcode_macro ", 1)[0]
+            return section.split("gcode:", 1)[1]
+
+        self.assertLess(commands("_UBOE_VAOC_SESSION_START").index("UBOE_VAOC_START"),
+                        commands("_UBOE_VAOC_SESSION_START").index("_UBOE_VAOC_LIGHTS ENABLE=1"))
+        self.assertLess(commands("_UBOE_VAOC_GUARDED_START").index("_VAOC_START"),
+                        commands("_UBOE_VAOC_GUARDED_START").index("_UBOE_VAOC_LIGHTS ENABLE=1"))
+        load = commands("_UBOE_VAOC_GUARDED_LOAD")
+        self.assertLess(load.index("_UBOE_VAOC_LIGHTS ENABLE=1"), load.index("_VAOC_LOAD_TOOL"))
+        self.assertGreater(load.rindex("_UBOE_VAOC_LIGHTS ENABLE=1"), load.index("_VAOC_LOAD_TOOL"))
+        for name, end in (("_UBOE_VAOC_SESSION_END", "UBOE_VAOC_END"),
+                          ("_UBOE_VAOC_GUARDED_END", "_VAOC_END")):
+            self.assertLess(commands(name).index(end), commands(name).index("_UBOE_VAOC_LIGHTS ENABLE=0"))
+
     def test_solve_pixel_to_xy_calculates_inverse_pixel_columns(self):
         matrix = module.solve_pixel_to_xy(
             [100, 200], [120, 200], [100, 220], [10, 20], [10.5, 20], [10, 20.5]
