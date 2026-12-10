@@ -46,11 +46,13 @@ def camera_center_correction(center: list[float], options: dict[str, Any]) -> tu
     return x, y
 
 
-def validate_full_auto_detection(result: dict[str, Any], expected_nozzle: float):
+def validate_full_auto_detection(result: dict[str, Any], expected_nozzle: float,
+                                 allow_reviewable_fallback: bool = False):
     candidates = result.get("nozzle_diameter_candidates_mm")
     outer = result.get("outer")
     support = result.get("edge_support")
-    if result.get("outer_method") != "circle":
+    method = result.get("outer_method")
+    if method != "circle" and not (allow_reviewable_fallback and method in ("targeted_circle", "saturated_color")):
         raise DetectionError("Full-auto requires a standard edge-detected outer circle; fallback needs review")
     if (not isinstance(outer, (list, tuple)) or len(outer) != 3
             or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in outer)
@@ -285,7 +287,7 @@ class UboeVaoc:
         notification = {k: v for k, v in self.status.items()
                 if k not in ("images", "calibration_images")}
         self.server.send_event("uboe_vaoc:status", notification)
-        if state in ("intervention", "awaiting_reference_center", "awaiting_detection_confirmation", "awaiting_center_confirmation", "awaiting_confirmation",
+        if state in ("intervention", "awaiting_fallback_confirmation", "awaiting_reference_center", "awaiting_detection_confirmation", "awaiting_center_confirmation", "awaiting_confirmation",
                      "recovery", "awaiting_calibration_reference", "awaiting_calibration_x",
                      "awaiting_calibration_return_x", "awaiting_calibration_y",
                      "awaiting_calibration_return_y", "awaiting_calibration_confirmation",
@@ -347,6 +349,9 @@ class UboeVaoc:
         buttons = {
             "intervention": [("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                              ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
+            "awaiting_fallback_confirmation": [("Approve detection", "UBOE_AUTO_VAOC_APPROVE", "warning"),
+                                                ("Retry capture", "UBOE_AUTO_VAOC_RETRY", "primary"),
+                                                ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
             "awaiting_reference_center": [("Approve T0 centering", "UBOE_AUTO_VAOC_APPROVE", "warning"),
                                           ("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                                           ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
@@ -410,7 +415,7 @@ class UboeVaoc:
         ]
         if state == "awaiting_center_confirmation":
             lines.append(f"action:prompt_text Post-move camera-center error: {self.status['center_error_mm']:.4f} mm")
-        elif "residual_mm" in self.status:
+        elif state != "awaiting_fallback_confirmation" and "residual_mm" in self.status:
             lines.append(f"action:prompt_text Measured XY residual: {self.status['residual_mm']:.4f} mm")
         lines.append("action:prompt_button_group_start")
         lines.extend(f"action:prompt_button {label}|{command}|{color}" for label, command, color in buttons)
@@ -549,6 +554,7 @@ class UboeVaoc:
             "awaiting_calibration_return_y": {"confirm_calibration_return", "abort_calibration"},
             "awaiting_calibration_confirmation": {"accept_calibration", "retry_calibration", "abort_calibration"},
             "intervention": {"retry", "abort"},
+            "awaiting_fallback_confirmation": {"approve", "retry", "abort"},
             "awaiting_reference_center": {"approve", "retry", "abort"},
             "awaiting_detection_confirmation": {"approve", "retry", "abort"},
             "awaiting_center_confirmation": {"approve", "retry", "abort"},
@@ -954,7 +960,8 @@ class UboeVaoc:
             raise AlignmentError("Invalid saved nozzle diameter")
         captures = []
         current = before
-        for sample in range(1, 4):
+        sample = 1
+        while sample <= 3:
             self.check_abort()
             response = await AsyncHTTPClient().fetch(
                 HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
@@ -990,7 +997,7 @@ class UboeVaoc:
                 raise DetectionError(f"T{tool}: {result['error']}")
             if options["full_auto"]:
                 try:
-                    validate_full_auto_detection(result, nozzle)
+                    validate_full_auto_detection(result, nozzle, allow_reviewable_fallback=True)
                 except DetectionError:
                     self.status["images"] = {f"T{tool}": result.get("preview")}
                     raise
@@ -1000,7 +1007,29 @@ class UboeVaoc:
             if (current["gcode_move"]["gcode_position"] != position
                     or current["save_variables"]["variables"] != variables):
                 raise AlignmentError("Printer position or saved variables changed during recognition")
+            if result.get("outer_method") in ("targeted_circle", "saturated_color"):
+                preview = result.get("preview")
+                if not preview:
+                    raise DetectionError(f"T{tool}: Fallback detection has no review image")
+                self.check_abort()
+                self.set_status("awaiting_fallback_confirmation",
+                                f"Review T{tool} fallback detection, snapshot {sample} of 3.",
+                                tool=f"T{tool}", images={f"T{tool}": preview})
+                choice = await self.decision.get()
+                if choice == "abort":
+                    raise AbortRequested()
+                self.action_pending = False
+                self.set_status("running", f"Checking T{tool} fallback detection.")
+                self.check_abort()
+                current = await self.check_active(tool)
+                if (current["gcode_move"]["gcode_position"] != position
+                        or current["save_variables"]["variables"] != variables):
+                    raise AlignmentError("Printer position or saved variables changed during fallback review")
+                self.check_abort()
+                if choice == "retry":
+                    continue
             captures.append((image, result))
+            sample += 1
         try:
             image, result = select_representative(captures, options)
         except DetectionError as exc:

@@ -112,6 +112,19 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(module.DetectionError):
                 module.validate_full_auto_detection(invalid, 0.4)
 
+    def test_reviewable_fallback_still_requires_full_auto_geometry_and_hole_checks(self):
+        result = {"outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+                  "nozzle_diameter_candidates_mm": [0.39, 0.41]}
+        module.validate_full_auto_detection(result, 0.4, allow_reviewable_fallback=True)
+        for invalid in (
+                {**result, "outer_method": "unknown"},
+                {**result, "outer": None},
+                {**result, "edge_support": 0.3},
+                {**result, "nozzle_diameter_candidates_mm": [0.4, 0.6]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(module.DetectionError):
+                module.validate_full_auto_detection(invalid, 0.4, allow_reviewable_fallback=True)
+
     def test_jog_macro_runs_guard_before_followup_macro(self):
         from jinja2 import Environment
 
@@ -948,6 +961,204 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
                 await self.component.capture(0, options)
         self.assertEqual(self.component.status["images"], {"T0": "image"})
         self.assertFalse(any("CORRECT" in call.args[0] or "CENTER_REFERENCE" in call.args[0]
+                             for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_each_fallback_snapshot_requires_approval_in_both_modes(self):
+        response = Mock(body=b"snapshot")
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        for full_auto in (False, True):
+            with self.subTest(full_auto=full_auto):
+                http = Mock(fetch=AsyncMock(return_value=response))
+                self.component.vision = AsyncMock(return_value={
+                    "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+                    "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+                    "nozzle_diameter_candidates_mm": [0.39, 0.41],
+                })
+                options = module.parse_settings(DEFAULTS, {"full_auto": full_auto, "allow_unverified_motion": True})
+                with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                        patch.object(module.asyncio, "sleep", side_effect=fast_sleep):
+                    task = asyncio.create_task(self.component.capture(0, options))
+                    for sample in range(1, 4):
+                        for _ in range(1000):
+                            if (self.component.status["state"] == "awaiting_fallback_confirmation"
+                                    and http.fetch.await_count == sample):
+                                break
+                            await real_sleep(0)
+                        else:
+                            self.fail(f"Fallback snapshot {sample} was not presented for approval")
+                        self.assertEqual(self.component.status["images"], {"T0": "image"})
+                        self.assertIn(f"snapshot {sample} of 3", self.component.status["message"])
+                        self.assertFalse(task.done())
+                        await self.component.action("approve")
+                    await task
+                self.assertEqual(http.fetch.await_count, 3)
+                self.assertFalse(any("CORRECT" in call.args[0] or "CENTER_REFERENCE" in call.args[0]
+                                     for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_fallback_retry_recaptures_without_moving(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        fallback = {
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        }
+        standard = {**fallback, "outer_method": "circle"}
+        self.component.vision = AsyncMock(side_effect=[fallback, fallback, standard, standard])
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", side_effect=fast_sleep):
+            task = asyncio.create_task(self.component.capture(0, options))
+            await self.wait_for("awaiting_fallback_confirmation")
+            await self.component.action("retry")
+            for _ in range(1000):
+                if self.component.status["state"] == "awaiting_fallback_confirmation" and http.fetch.await_count == 2:
+                    break
+                await real_sleep(0)
+            else:
+                self.fail("Fallback snapshot was not recaptured")
+            self.assertIn("snapshot 1 of 3", self.component.status["message"])
+            self.assertEqual(self.component.klippy.run_gcode.await_count, 1)
+            self.assertEqual(self.component.klippy.run_gcode.await_args.args[0], "M400")
+            await self.component.action("approve")
+            await task
+        self.assertEqual(http.fetch.await_count, 4)
+
+    async def test_fallback_approval_rejects_position_changes(self):
+        moved = False
+
+        def active(tool):
+            state = printer_state(tool)
+            if moved:
+                state["gcode_move"]["gcode_position"][0] += 1
+            return state
+
+        self.component.check_active = AsyncMock(side_effect=active)
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        })
+        http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", side_effect=fast_sleep):
+            task = asyncio.create_task(self.component.capture(0, options))
+            await self.wait_for("awaiting_fallback_confirmation")
+            moved = True
+            await self.component.action("approve")
+            with self.assertRaisesRegex(module.AlignmentError, "changed during fallback review"):
+                await task
+        self.assertEqual(http.fetch.await_count, 1)
+
+    async def test_fallback_approval_does_not_override_repeatability(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        fallback = {
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        }
+        self.component.vision = AsyncMock(side_effect=[
+            fallback, {**fallback, "center": [482, 400]}, fallback,
+        ])
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", side_effect=fast_sleep):
+            task = asyncio.create_task(self.component.capture(0, options))
+            for sample in range(1, 4):
+                for _ in range(1000):
+                    if (self.component.status["state"] == "awaiting_fallback_confirmation"
+                            and http.fetch.await_count == sample):
+                        break
+                    await real_sleep(0)
+                else:
+                    self.fail(f"Fallback snapshot {sample} was not presented for approval")
+                await self.component.action("approve")
+            with self.assertRaisesRegex(module.DetectionError, "not repeatable"):
+                await task
+
+    async def test_fallback_cannot_bypass_full_auto_hole_checks(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.3,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        })
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "insufficient edge support"):
+                await self.component.capture(0, options)
+        self.assertNotEqual(self.component.status["state"], "awaiting_fallback_confirmation")
+        self.assertEqual(http.fetch.await_count, 1)
+
+    async def test_fallback_review_can_abort_before_further_captures(self):
+        http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        })
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", side_effect=fast_sleep):
+            task = asyncio.create_task(self.component.capture(0, options))
+            await self.wait_for("awaiting_fallback_confirmation")
+            await self.component.action("abort")
+            with self.assertRaises(module.AbortRequested):
+                await task
+        self.assertEqual(http.fetch.await_count, 1)
+
+    async def test_aborting_fallback_review_restores_run_journal(self):
+        http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        })
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        real_sleep = asyncio.sleep
+
+        async def fast_sleep(_delay):
+            await real_sleep(0)
+
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", side_effect=fast_sleep):
+            task = asyncio.create_task(self.component.run("align", options))
+            await self.wait_for("awaiting_fallback_confirmation")
+            await self.component.action("abort")
+            await task
+        self.assertEqual(self.component.status["state"], "aborted")
+        self.assertIsNone(self.component.original)
+        self.assertTrue(any("GUARDED_RESTORE" in call.args[0]
+                            for call in self.component.klippy.run_gcode.call_args_list))
+        self.assertFalse(any("GUARDED_CORRECT" in call.args[0] or "GUARDED_CENTER_REFERENCE" in call.args[0]
                              for call in self.component.klippy.run_gcode.call_args_list))
 
     async def test_capture_keeps_a_real_frame_and_propagates_review(self):

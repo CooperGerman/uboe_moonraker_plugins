@@ -243,7 +243,7 @@
                 'awaiting_calibration_reference', 'awaiting_calibration_x',
                 'awaiting_calibration_return_x', 'awaiting_calibration_y',
                 'awaiting_calibration_return_y', 'awaiting_calibration_confirmation',
-                'running', 'awaiting_reference_center', 'awaiting_detection_confirmation', 'awaiting_center_confirmation', 'awaiting_confirmation',
+                'running', 'awaiting_fallback_confirmation', 'awaiting_reference_center', 'awaiting_detection_confirmation', 'awaiting_center_confirmation', 'awaiting_confirmation',
             ]);
             const shouldShow = liveStates.has(state.state);
             document.getElementById('calibration-stage').hidden = !shouldShow;
@@ -321,9 +321,9 @@
                     jogMode.push(`Alignment: ${state.full_auto ? 'full auto' : 'operator reviewed'}.`);
                 }
                 document.getElementById('motion-mode').textContent = jogMode.join(' ');
-                document.getElementById('measurement').textContent = state.state === 'awaiting_center_confirmation' || state.residual_mm == null ? '' :
+                document.getElementById('measurement').textContent = ['awaiting_center_confirmation', 'awaiting_fallback_confirmation'].includes(state.state) || state.residual_mm == null ? '' :
                     `Residual ${state.residual_mm.toFixed(4)} mm; iteration ${state.iteration}; stable ${state.stable_iterations}.`;
-                document.getElementById('center-errors').textContent = state.state === 'awaiting_center_confirmation' ?
+                document.getElementById('center-errors').textContent = state.state === 'awaiting_fallback_confirmation' ? '' : state.state === 'awaiting_center_confirmation' ?
                     `${state.tool} ${state.center_error_mm.toFixed(4)} mm from crosshair.` : state.camera_center_errors_mm ?
                     `T0 ${state.camera_center_errors_mm[0].toFixed(4)} mm; T1 ${state.camera_center_errors_mm[1].toFixed(4)} mm.` : '';
                 const calibration = state.calibration || state.stored_calibration;
@@ -342,6 +342,7 @@
                     awaiting_calibration_return_y: 'Use the guarded return button to move T0 back to the origin.',
                     awaiting_calibration_confirmation: 'Inspect the origin, X and Y captures and the calculated values before accepting.',
                     running: 'Measuring nozzle positions.',
+                    awaiting_fallback_confirmation: 'Review the detected ring and nozzle hole for this snapshot.',
                     awaiting_reference_center: 'Review T0 and the camera-centering move.',
                     awaiting_detection_confirmation: 'Review the detected holes and proposed correction.',
                     awaiting_center_confirmation: 'Review the nozzle position after the correction.',
@@ -370,6 +371,7 @@
                     starting: [['Abort and restore', 'abort']],
                     running: [['Abort and restore', 'abort']],
                     intervention: [['Retry', 'retry'], ['Abort and restore', 'abort']],
+                    awaiting_fallback_confirmation: [['Approve detection', 'approve'], ['Retry capture', 'retry'], ['Abort and restore', 'abort']],
                     awaiting_reference_center: [['Approve T0 centering', 'approve'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
                     awaiting_detection_confirmation: [['Approve correction', 'approve'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
                     awaiting_center_confirmation: [['Approve result', 'approve'], ['Retry capture', 'retry'], ['Abort and restore', 'abort']],

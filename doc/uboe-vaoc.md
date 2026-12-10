@@ -168,7 +168,8 @@ use. Measure `pixels_per_mm` independently at the nozzle plane, and use the
 actual visible circular boundary for `outer_diameter_mm`. The detector allows
 outer radii within 15% of the configured size; if the circle is incomplete,
 it can fall back to a targeted circle search or a saturated-color candidate
-independent of hue. Both fallbacks require manual review. Low
+independent of hue. Each snapshot using a fallback requires operator approval,
+including in full-auto mode. Low
 saturation socks and poor lighting may not work with the color fallback; the
 edge-based circle search still applies. Multiple plausible candidates are
 rejected. Sock color does not determine nozzle size: the saved `nozzle_sizes`
@@ -331,9 +332,10 @@ Full-auto skips intermediate correction approvals but retains motion limits,
 repeatability checks, abort/recovery, and final approval. Each detected frame
 must have an outer circle, adequate edge support, and two hole-fit diameter
 estimates within 20% of the configured nozzle size; mismatches or failed
-detections pause for intervention before a correction. The targeted-circle and
-saturated-color fallbacks also pause full-auto for intervention; they have not
-been validated for autonomous motion.
+detections pause for intervention before a correction. Targeted-circle and
+saturated-color fallback images require individual operator approval in both
+modes; full-auto still enforces the hole and size checks, repeatability, and
+final approval. These fallbacks have not been validated for autonomous motion.
 
 The two fits share a size prior and are not independent measurements; they can
 agree on an incorrect feature or fail to detect a wrong nozzle. The edge score
