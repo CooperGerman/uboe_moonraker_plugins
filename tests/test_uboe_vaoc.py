@@ -218,6 +218,13 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(module.DetectionError, "not repeatable"):
             module.select_representative(captures, opts)
 
+    def test_repeatability_failure_reports_maximum_spread_and_limit(self):
+        options = module.parse_settings(DEFAULTS, {"repeatability_mm": 0.015})
+        captures = [("a", {"center": [0, 0]}), ("b", {"center": [2, 0]}),
+                    ("c", {"center": [4, 0]})]
+        with self.assertRaisesRegex(module.DetectionError, r"maximum spread 0\.0400 mm; limit 0\.0150 mm"):
+            module.select_representative(captures, options)
+
 
 class ArchiveTests(unittest.TestCase):
     def test_complete_partial_record_is_recovered_and_incomplete_is_reported(self):
@@ -776,7 +783,26 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         await self.component.action("abort")
         await task
         self.assertEqual(self.component.status["state"], "aborted")
+        self.assertFalse(self.component.action_pending)
         self.assertFalse(any("CORRECT" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
+        await self.component.action("session_end")
+        await self.component.session_task
+        self.assertTrue(any("_UBOE_VAOC_SESSION_END" in call.args[0]
+                    for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_failed_abort_restoration_still_blocks_session_exit(self):
+        self.component.capture = AsyncMock(side_effect=module.DetectionError("no hole"))
+        self.component.restore = AsyncMock(side_effect=RuntimeError("Restore failed"))
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("intervention")
+        with self.assertLogs(level="ERROR"):
+            await self.component.action("abort")
+            await task
+        self.assertEqual(self.component.status["state"], "recovery")
+        self.assertFalse(self.component.action_pending)
+        self.assertIsNotNone(self.component.original)
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            await self.component.action("session_end")
 
     async def test_archive_failure_restores_offsets(self):
         self.component.capture = AsyncMock(side_effect=OSError("disk full"))

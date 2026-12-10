@@ -164,16 +164,21 @@ def select_representative(captures: list[tuple[str, dict[str, Any]]],
                           options: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     a, b, c, d = options["pixel_to_xy"]
     distances = [0.0] * len(captures)
+    max_distance = 0.0
     for i, (_, left) in enumerate(captures):
         for j in range(i + 1, len(captures)):
             right = captures[j][1]
             dx = left["center"][0] - right["center"][0]
             dy = left["center"][1] - right["center"][1]
             distance = math.hypot(a * dx + b * dy, c * dx + d * dy)
-            if distance >= options["repeatability_mm"]:
-                raise DetectionError("Nozzle detection is not repeatable across snapshots")
+            max_distance = max(max_distance, distance)
             distances[i] += distance
             distances[j] += distance
+    if max_distance >= options["repeatability_mm"]:
+        raise DetectionError(
+            f"Nozzle detection is not repeatable across snapshots "
+            f"(maximum spread {max_distance:.4f} mm; limit {options['repeatability_mm']:.4f} mm)"
+        )
     image, detection = captures[min(range(len(captures)), key=distances.__getitem__)]
     detection = dict(detection)
     detection["requires_confirmation"] = any(
@@ -987,9 +992,9 @@ class UboeVaoc:
             captures.append((image, result))
         try:
             image, result = select_representative(captures, options)
-        except DetectionError:
+        except DetectionError as exc:
             self.status["images"] = {f"T{tool}": captures[-1][1]["preview"]}
-            raise
+            raise DetectionError(f"T{tool}: {exc}") from exc
         return image, result, current
 
     async def vision(self, request: dict[str, Any]):
@@ -1260,6 +1265,8 @@ class UboeVaoc:
                     logging.exception("Automatic VAOC offset restoration failed")
                     message += f" Offset restoration failed: {restore_exc}. Use recovery before printing."
             self.set_status("recovery" if self.original is not None else "error", message)
+        finally:
+            self.action_pending = False
 
 
 class DetectionError(AlignmentError):

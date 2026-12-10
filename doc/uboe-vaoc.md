@@ -263,6 +263,8 @@ Quitting preserves the prior VAOC completion flag. The request schedules the
 operation and returns before homing or movement finishes; monitor **Session
 action** and the live VAOC state for completion or errors. A network timeout
 does not prove an operation stopped, so check the state before retrying.
+If an alignment is paused for intervention, choose **Abort and restore**
+and wait for recovery to finish before quitting VAOC.
 
 To display the review page inside Mainsail's webcam panel, add a webcam in
 Interface Settings → Webcams with service **HTML Iframe**, stream URL
@@ -279,6 +281,9 @@ do not automatically open the panel.
 
 Each nozzle measurement uses three snapshots; if any pair differs by
 `repeatability_mm` or more in calibrated XY, the run pauses for intervention.
+The intervention message reports the tool, maximum measured frame-to-frame
+spread, and the configured limit; a visually plausible individual frame does
+not establish repeatability.
 If omitted, `repeatability_mm` defaults to half of the effective
 `tolerance_mm`. It can be configured or overridden independently, from
 0.0005 mm up to `tolerance_mm`. Determine it from repeatability
