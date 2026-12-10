@@ -6,32 +6,41 @@
     <title>Uboe automatic VAOC review</title>
     <style>
         [hidden] { display: none !important; }
-        body { margin: 1.25rem auto; max-width: 1200px; padding: 0 1rem; font: 14px system-ui, sans-serif; background: #17191c; color: #eee; }
+        body { margin: 1.25rem auto; padding: 0 1rem; font: 14px system-ui, sans-serif; background: #17191c; color: #eee; }
         h1 { font-size: 1.35rem; margin: 0 0 .75rem; }
         h2 { font-size: 1rem; margin: 1.25rem 0 .5rem; }
-        table { border-collapse: collapse; width: 100%; }
+        table { border-collapse: collapse; table-layout: fixed; width: 100%; }
         th, td { padding: .4rem .5rem; text-align: left; vertical-align: top; border-bottom: 1px solid #444; }
+        td { overflow-wrap: anywhere; }
         th { width: 10rem; color: #b7c3c6; font-weight: 500; }
         details { border-top: 1px solid #444; padding: .65rem 0; }
         summary { cursor: pointer; font-weight: 600; }
-        #session-actions { margin: .5rem 0 1rem; }
-        .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
-        .calibration-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
-        .calibration-stage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 320px); gap: 1rem; align-items: start; }
-        .calibration-copy { min-width: 0; }
+        .workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 3fr); gap: 1.25rem; align-items: start; }
+        .workspace-main, .review-images, .review-controls { min-width: 0; }
+        .review-stage { display: grid; grid-template-columns: minmax(150px, 190px) minmax(0, 1fr); gap: 1rem; align-items: start; margin-top: 1rem; }
+        #session-actions, #actions { display: flex; flex-direction: column; align-items: stretch; gap: .5rem; margin: .5rem 0 1rem; }
+        .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: 1rem; }
+        .calibration-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 1rem; }
         .live-camera { margin: 0; width: 100%; }
         .live-camera canvas { display: block; width: 100%; aspect-ratio: 1; background: #17191c; }
         .live-camera figcaption { margin-bottom: .5rem; }
-        #live-note { max-width: 320px; }
-        @media (max-width: 680px) { .calibration-stage { grid-template-columns: minmax(0, 1fr); } .live-camera { max-width: 320px; } }
+        @media (max-width: 680px) { .workspace, .review-stage { grid-template-columns: minmax(0, 1fr); } .live-camera { max-width: 320px; } th { width: 6.5rem; } }
         img { display: block; width: 100%; }
         figure { margin: 0; }
-        button { padding: .6rem 1rem; margin: .5rem .5rem .5rem 0; cursor: pointer; }
+        button { padding: .6rem 1rem; cursor: pointer; }
         button:disabled { cursor: not-allowed; }
         #error { color: #ff8e8e; white-space: pre-wrap; }
     </style>
 </head>
 <body>
+    <main class="workspace">
+    <figure id="live-camera" class="live-camera">
+        <figcaption id="live-caption">Live nozzle camera</figcaption>
+        <canvas id="live-canvas" width="320" height="320" aria-label="Live nozzle camera, oriented to machine axes"></canvas>
+        <p id="live-note">Connecting to camera...</p>
+        <button id="live-retry" type="button" hidden>Retry camera</button>
+    </figure>
+    <div class="workspace-main">
     <h1>Uboe automatic VAOC</h1>
     <table aria-label="VAOC status">
         <tbody>
@@ -47,36 +56,35 @@
             <tr><th scope="row">Snapshot archive</th><td id="archive"></td></tr>
         </tbody>
     </table>
-    <div id="session-actions"></div>
-    <label><input id="full-auto" type="checkbox"> Full auto (experimental; no per-move approval)</label>
-    <div id="actions"></div>
-    <p id="error" role="alert"></p>
-    <div id="calibration-stage" class="calibration-stage" hidden>
-        <div class="calibration-copy">
+    <div class="review-stage">
+        <div class="review-controls">
+            <div id="session-actions"></div>
+            <label><input id="full-auto" type="checkbox"> Full auto (experimental; no per-move approval)</label>
+            <div id="actions"></div>
+            <p id="error" role="alert"></p>
             <p id="instructions">The crosshair marks the T0 reference in both images. Check that the detected hole is correct.</p>
         </div>
-        <figure id="live-camera" class="live-camera">
-            <figcaption id="live-caption">Live nozzle camera</figcaption>
-            <canvas id="live-canvas" width="320" height="320" aria-label="Live nozzle camera, oriented to machine axes"></canvas>
-            <p id="live-note"></p>
-        </figure>
-    </div>
-    <img id="live-source" alt="" hidden>
-    <details id="alignment-section" open hidden>
+        <div class="review-images">
+        <details id="alignment-section" open hidden>
     <summary>Nozzle alignment</summary>
     <div class="images">
         <figure id="figure-T0" hidden><figcaption>T0</figcaption><img id="image-T0" alt="Annotated T0 nozzle"></figure>
         <figure id="figure-T1" hidden><figcaption>T1</figcaption><img id="image-T1" alt="Annotated T1 nozzle"></figure>
     </div>
-    </details>
-    <details id="calibration-section" open hidden>
+        </details>
+        <details id="calibration-section" open hidden>
     <summary>Camera calibration</summary>
     <div id="calibration-images" class="calibration-images" hidden>
         <figure><figcaption>Origin</figcaption><img id="image-origin" alt="Calibration origin nozzle"></figure>
         <figure><figcaption>Positive X</figcaption><img id="image-calibration-x" alt="Nozzle after positive X jog"></figure>
         <figure><figcaption>Positive Y</figcaption><img id="image-calibration-y" alt="Nozzle after positive Y jog"></figure>
     </div>
-    </details>
+        </details>
+        </div>
+    </div>
+    </div>
+    </main>
+    <img id="live-source" alt="" hidden>
     <script>
         const statusUrl = new URL('status', location.href);
         const actionUrl = new URL('action', location.href);
@@ -198,7 +206,7 @@
 
         function drawLiveFrame(timestamp) {
             if (!liveActive) return;
-            if (timestamp - lastLiveDraw >= 100 && liveSource.complete && liveSource.naturalWidth) {
+            if (timestamp - lastLiveDraw >= 100 && liveSource.naturalWidth && liveSource.naturalHeight) {
                 const size = liveCanvas.width;
                 const matrix = window.livePixelToXY;
                 const calibration = window.liveCalibration;
@@ -239,20 +247,6 @@
         }
 
         function updateLiveCamera(state) {
-            const liveStates = new Set([
-                'awaiting_calibration_reference', 'awaiting_calibration_x',
-                'awaiting_calibration_return_x', 'awaiting_calibration_y',
-                'awaiting_calibration_return_y', 'awaiting_calibration_confirmation',
-                'running', 'awaiting_fallback_confirmation', 'awaiting_reference_center', 'awaiting_detection_confirmation', 'awaiting_center_confirmation', 'awaiting_confirmation',
-            ]);
-            const shouldShow = liveStates.has(state.state);
-            document.getElementById('calibration-stage').hidden = !shouldShow;
-            if (!shouldShow) {
-                liveActive = false;
-                cancelAnimationFrame(liveFrame);
-                liveSource.removeAttribute('src');
-                return;
-            }
             window.liveCalibration = state.calibration || state.stored_calibration || null;
             window.livePixelToXY = window.liveCalibration && window.liveCalibration.pixel_to_xy;
             document.getElementById('live-caption').textContent = window.livePixelToXY
@@ -268,6 +262,22 @@
                 liveFrame = requestAnimationFrame(drawLiveFrame);
             }
         }
+
+        liveSource.addEventListener('error', () => {
+            liveContext.setTransform(1, 0, 0, 1, 0, 0);
+            liveContext.fillStyle = '#17191c';
+            liveContext.fillRect(0, 0, liveCanvas.width, liveCanvas.height);
+            document.getElementById('live-note').textContent = 'Live camera unavailable. Check the Mainsail webcam stream.';
+            document.getElementById('live-retry').hidden = false;
+        });
+        liveSource.addEventListener('load', () => {
+            document.getElementById('live-retry').hidden = true;
+        });
+        document.getElementById('live-retry').addEventListener('click', () => {
+            document.getElementById('live-note').textContent = 'Connecting to camera...';
+            document.getElementById('live-retry').hidden = true;
+            liveSource.src = `/webcam/?action=stream&retry=${Date.now()}`;
+        });
 
         async function update() {
             try {

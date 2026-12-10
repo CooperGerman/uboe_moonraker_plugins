@@ -227,12 +227,12 @@ transform and return to the values in `moonraker.conf`. This does not change
 nozzle offsets or delete archived snapshots. Discard is unavailable while an
 alignment, calibration, or recovery operation is active.
 
-During calibration capture, jog, return, review, and alignment states, the review page
-shows a live feed through Mainsail's same-origin `/webcam/?action=stream` proxy.
+The review page shows a live feed through Mainsail's same-origin
+`/webcam/?action=stream` proxy when the stream is available.
 When a stored transform is available, the canvas presents machine +X to the
 right and +Y upward. This transform is display-only; archived and detector
-snapshots remain in their original camera orientation. The live feed is hidden
-outside calibration and alignment steps.
+snapshots remain in their original camera orientation. The camera cover may be
+closed outside a VAOC session.
 
 ## Operation and safety
 
