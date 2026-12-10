@@ -98,13 +98,14 @@ class SettingsTests(unittest.TestCase):
         self.assertTrue(options["full_auto"])
 
     def test_full_auto_rejects_mismatched_or_unverified_hole_size(self):
-        result = {"outer": [480, 400, 200], "edge_support": 0.8,
+        result = {"outer": [480, 400, 200], "outer_method": "circle", "edge_support": 0.8,
                   "nozzle_diameter_candidates_mm": [0.39, 0.41]}
         module.validate_full_auto_detection(result, 0.4)
         for invalid in (
                 {**result, "nozzle_diameter_candidates_mm": [0.4, 0.6]},
                 {**result, "edge_support": 0.3},
                 {**result, "outer": None},
+                {**result, "outer_method": "saturated_color"},
                 {**result, "nozzle_diameter_candidates_mm": [0.4]},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(module.DetectionError):
@@ -190,6 +191,10 @@ class SettingsTests(unittest.TestCase):
                        {"snapshot_archive_credentials": ""}):
             with self.subTest(values=values), self.assertRaises(ValueError):
                 module.UboeVaoc(FakeConfig("/printer_data", values))
+
+    def test_invalid_prompt_mode_is_rejected(self):
+        with self.assertRaisesRegex(ValueError, "prompt_mode"):
+            module.UboeVaoc(FakeConfig("/printer_data", {"prompt_mode": "sometimes"}))
 
     def test_overrides_and_invalid_safety_values(self):
         opts = module.parse_settings(DEFAULTS, {"tolerance_mm": "0.02", "stable_iterations": "3"})
@@ -392,13 +397,17 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.database.delete_item = AsyncMock()
         self.component.status = {"state": "starting"}
         self.component.review_url = "/server/uboe_vaoc/review"
+        self.component.prompt_mode = "auto"
         self.component.snapshot_url = "http://127.0.0.1/snapshot"
         self.component.archive = None
         self.component.original = None
         self.component.task = None
         self.component.session_in_progress = False
+        self.component.session_task = None
+        self.component.session_status = None
         self.component.decision = asyncio.Queue(maxsize=1)
         self.component.action_pending = False
+        self.component.prompt_open = False
         self.component.defaults = DEFAULTS.copy()
         self.component.config_defaults = DEFAULTS.copy()
         self.component.calibration = None
@@ -420,8 +429,61 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         await self.component.api_calibrate(request)
         self.component.start_calibration.assert_called_once_with("0.5", None)
 
+    async def test_enabled_review_iframe_suppresses_automatic_prompt_but_not_explicit_show(self):
+        webcam = types.SimpleNamespace(enabled=True, service="iframe", stream_url="/server/uboe_vaoc/review")
+        self.component.server.lookup_component.return_value = types.SimpleNamespace(get_webcams=lambda: {"review": webcam})
+        self.component.status = {"state": "intervention", "message": "Review detection"}
+        self.component.show_prompt()
+        messages = [call.args[1] for call in self.component.server.send_event.call_args_list]
+        self.assertTrue(any("Review detection" in message for message in messages))
+        self.assertFalse(any("action:prompt_begin" in message for message in messages))
+        self.component.server.send_event.reset_mock()
+        self.component.remote_show()
+        messages = [call.args[1] for call in self.component.server.send_event.call_args_list]
+        self.assertTrue(any("action:prompt_begin" in message for message in messages))
+
+    async def test_disabled_or_unrelated_iframes_do_not_hide_prompts(self):
+        for webcam in (
+            types.SimpleNamespace(enabled=False, service="iframe", stream_url="/server/uboe_vaoc/review"),
+            types.SimpleNamespace(enabled=True, service="mjpegstreamer", stream_url="/server/uboe_vaoc/review"),
+            types.SimpleNamespace(enabled=True, service="iframe", stream_url="https://other.invalid/server/uboe_vaoc/review"),
+        ):
+            with self.subTest(webcam=webcam):
+                self.component.server.send_event.reset_mock()
+                self.component.server.lookup_component.return_value = types.SimpleNamespace(get_webcams=lambda: {"camera": webcam})
+                self.component.status = {"state": "intervention", "message": "Review detection"}
+                self.component.show_prompt()
+                messages = [call.args[1] for call in self.component.server.send_event.call_args_list]
+                self.assertTrue(any("action:prompt_begin" in message for message in messages))
+
+    async def test_iframe_decision_does_not_close_an_unopened_prompt(self):
+        webcam = types.SimpleNamespace(enabled=True, service="iframe", stream_url="/server/uboe_vaoc/review")
+        self.component.server.lookup_component.return_value = types.SimpleNamespace(get_webcams=lambda: {"review": webcam})
+        self.component.set_status("intervention", "Review detection")
+        await self.component.action("retry")
+        responses = [call.args[1] for call in self.component.server.send_event.call_args_list
+                     if call.args[0] == "server:gcode_response"]
+        self.assertFalse(any("action:prompt_end" in response for response in responses))
+
+    async def test_always_mode_retains_prompts_with_review_iframe(self):
+        webcam = types.SimpleNamespace(enabled=True, service="iframe", stream_url="/server/uboe_vaoc/review")
+        self.component.server.lookup_component.return_value = types.SimpleNamespace(get_webcams=lambda: {"review": webcam})
+        self.component.prompt_mode = "always"
+        self.component.set_status("intervention", "Review detection")
+        responses = [call.args[1] for call in self.component.server.send_event.call_args_list
+                     if call.args[0] == "server:gcode_response"]
+        self.assertTrue(any("action:prompt_begin" in response for response in responses))
+
+    async def test_status_reports_detected_review_iframe_and_prompt_mode(self):
+        webcam = types.SimpleNamespace(enabled=True, service="iframe", stream_url="/server/uboe_vaoc/review")
+        self.component.server.lookup_component.return_value = types.SimpleNamespace(get_webcams=lambda: {"review": webcam})
+        status = await self.component.get_status(Mock())
+        self.assertTrue(status["review_iframe_configured"])
+        self.assertEqual(status["prompt_mode"], "auto")
+
     async def test_end_session_calls_guarded_macro_when_idle_and_homed(self):
         await self.component.action("session_end")
+        await self.component.session_task
         self.component.klippy.run_gcode.assert_awaited_once_with("_UBOE_VAOC_SESSION_END\nM400")
         self.assertFalse(self.component.session_in_progress)
 
@@ -430,12 +492,52 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         state["gcode_macro _VAOC"]["is_started"] = False
         self.component.query = AsyncMock(return_value=state)
         await self.component.action("session_start")
+        await self.component.session_task
         self.component.klippy.run_gcode.assert_awaited_once_with("_UBOE_VAOC_SESSION_START\nM400")
         self.component.klippy.run_gcode.reset_mock()
         state["gcode_macro _VAOC"]["is_started"] = True
         with self.assertRaisesRegex(RuntimeError, "state changed"):
             await self.component.action("session_start")
         self.component.klippy.run_gcode.assert_not_awaited()
+
+    async def test_session_start_returns_before_homing_and_blocks_other_actions(self):
+        state = printer_state()
+        state["gcode_macro _VAOC"]["is_started"] = False
+        self.component.query = AsyncMock(return_value=state)
+        gate = asyncio.Event()
+        async def run_gcode(command):
+            await gate.wait()
+        self.component.klippy.run_gcode = AsyncMock(side_effect=run_gcode)
+        await asyncio.wait_for(self.component.action("session_start"), 0.5)
+        self.assertTrue(self.component.session_in_progress)
+        self.assertEqual(self.component.session_status["state"], "starting")
+        with self.assertRaisesRegex(RuntimeError, "automation or recovery"):
+            await self.component.action("session_start")
+        with self.assertRaisesRegex(module.AlignmentError, "session control"):
+            self.component.start_calibration(0.5)
+        gate.set()
+        await self.component.session_task
+        self.assertFalse(self.component.session_in_progress)
+        self.assertEqual(self.component.session_status["state"], "completed")
+
+    async def test_session_failure_is_reported_after_request_returns(self):
+        state = printer_state()
+        state["gcode_macro _VAOC"]["is_started"] = False
+        self.component.query = AsyncMock(return_value=state)
+        self.component.klippy.run_gcode = AsyncMock(side_effect=RuntimeError("Guard rejected start"))
+        with self.assertLogs(level="ERROR"):
+            await self.component.action("session_start")
+            await self.component.session_task
+        self.assertEqual(self.component.session_status["state"], "error")
+        self.assertIn("Guard rejected start", self.component.session_status["message"])
+        self.assertFalse(self.component.session_in_progress)
+
+    async def test_session_preflight_failure_releases_lock(self):
+        self.component.query = AsyncMock(side_effect=RuntimeError("Klipper disconnected"))
+        with self.assertRaisesRegex(RuntimeError, "Klipper disconnected"):
+            await self.component.action("session_start")
+        self.assertFalse(self.component.session_in_progress)
+        self.assertIsNone(self.component.session_task)
 
     async def test_end_session_rejects_unhomed_printer(self):
         state = printer_state()
@@ -705,7 +807,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         http = Mock(fetch=AsyncMock(return_value=response))
         self.component.vision = AsyncMock(return_value={
             "center": [480, 400], "width": 960, "height": 800,
-            "preview": "image", "outer": [480, 400, 200], "edge_support": 0.8,
+            "preview": "image", "outer": [480, 400, 200], "outer_method": "circle", "edge_support": 0.8,
             "nozzle_diameter_candidates_mm": [0.6, 0.6],
         })
         options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})

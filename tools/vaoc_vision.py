@@ -80,10 +80,9 @@ def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
     return candidates[0]
 
 
-def choose_red_outer(image, radius, center, search_radius):
+def choose_saturated_outer(image, radius, center, search_radius):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (0, 65, 65), (12, 255, 255))
-    mask |= cv2.inRange(hsv, (170, 65, 65), (179, 255, 255))
+    mask = cv2.inRange(hsv, (0, 65, 65), (179, 255, 255))
     size = max(3, round(radius * 0.035)) | 1
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((size, size), dtype=np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -91,14 +90,19 @@ def choose_red_outer(image, radius, center, search_radius):
     candidates = []
     for contour in contours:
         (x, y), r = cv2.minEnclosingCircle(contour)
+        area = cv2.contourArea(contour)
+        perimeter = cv2.arcLength(contour, True)
         if (not radius * 0.85 <= r <= radius * 1.15
                 or math.hypot(x - center[0], y - center[1]) > search_radius
                 or x - r < 0 or y - r < 0 or x + r >= width or y + r >= height
-                or cv2.contourArea(contour) < 0.15 * math.pi * r * r):
+                or area < 0.15 * math.pi * r * r
+                or perimeter <= 0 or 4 * math.pi * area / (perimeter * perimeter) < 0.45):
             continue
         candidates.append((x, y, r))
+    if not candidates:
+        raise ValueError("No sufficiently circular colored outer nozzle ring found")
     if len(candidates) != 1:
-        raise ValueError("No unique red outer nozzle ring found")
+        raise AmbiguousCircleError("Ambiguous colored outer nozzle rings found")
     return (0.55, *candidates[0])
 
 
@@ -192,10 +196,12 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
     try:
         outer = choose_circle(gray, outer_radius, center, outer_search,
                               "outer nozzle", min_support=0.55)
+        outer_method = "circle"
     except AmbiguousCircleError:
         raise
     except ValueError:
-        outer = choose_red_outer(small, outer_radius, center, outer_search)
+        outer = choose_saturated_outer(small, outer_radius, center, outer_search)
+        outer_method = "saturated_color"
     _, ox, oy, outer_r = outer
     ox, oy, outer_r = ox / scale, oy / scale, outer_r / scale
     radius = nozzle_diameter * pixels_per_mm / 2
@@ -221,6 +227,7 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
         "center": [x + x0, y + y0],
         "radius": r,
         "outer": [ox, oy, outer_r],
+        "outer_method": outer_method,
         "edge_support": hole[0],
         "nozzle_diameter_candidates_mm": [2 * hole[3] / pixels_per_mm, 2 * r / pixels_per_mm],
         "requires_confirmation": True,

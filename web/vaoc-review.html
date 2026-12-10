@@ -37,10 +37,12 @@
         <tbody>
             <tr><th scope="row">Automation</th><td id="status">Connecting to Moonraker...</td></tr>
             <tr><th scope="row">VAOC session</th><td id="vaoc-session">Checking VAOC session...</td></tr>
+            <tr><th scope="row">Session action</th><td id="session-operation"></td></tr>
             <tr><th scope="row">Measurement</th><td id="measurement"></td></tr>
             <tr><th scope="row">Camera center</th><td id="center-errors"></td></tr>
             <tr><th scope="row">Correction</th><td id="correction"></td></tr>
             <tr><th scope="row">Calibration mode</th><td id="motion-mode"></td></tr>
+            <tr><th scope="row">Prompts</th><td id="prompt-delivery"></td></tr>
             <tr><th scope="row">Result</th><td id="completion"></td></tr>
             <tr><th scope="row">Snapshot archive</th><td id="archive"></td></tr>
         </tbody>
@@ -272,20 +274,29 @@
                 const response = await fetch(statusUrl, {cache: 'no-store'});
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const state = (await response.json()).result;
+                document.getElementById('prompt-delivery').textContent =
+                    state.prompt_mode === 'auto' && state.review_iframe_configured
+                    ? 'Review iframe configured; automatic Mainsail dialogs suppressed.'
+                    : 'Mainsail dialogs enabled.';
                 let canStart = false;
                 let sessionButtons = [];
+                const sessionBusy = ['starting', 'ending'].includes(state.session_control?.state);
+                const session = state.session_control;
+                document.getElementById('full-auto').disabled = sessionBusy;
+                document.getElementById('session-operation').textContent = session ?
+                    `${session.state}: ${session.message}` : '';
                 try {
                     const printerResponse = await fetch(printerStatusUrl, {cache: 'no-store'});
                     if (!printerResponse.ok) throw new Error(`HTTP ${printerResponse.status}`);
                     const printer = (await printerResponse.json()).result.status;
                     const vaoc = printer['gcode_macro _VAOC'];
                     if (typeof vaoc?.is_started !== 'boolean') throw new Error('VAOC state unavailable');
-                    canStart = vaoc.is_started && printer.toolhead?.homed_axes?.includes('xyz') &&
+                    canStart = !sessionBusy && vaoc.is_started && printer.toolhead?.homed_axes?.includes('xyz') &&
                         typeof printer.print_stats?.state === 'string' &&
                         !['printing', 'paused'].includes(printer.print_stats?.state);
                     const printerIdle = typeof printer.print_stats?.state === 'string' &&
                         !['printing', 'paused'].includes(printer.print_stats.state);
-                    const automationIdle = ['idle', 'aborted', 'error', 'completed', 'completed_calibration'].includes(state.state);
+                    const automationIdle = !sessionBusy && ['idle', 'aborted', 'error', 'completed', 'completed_calibration'].includes(state.state);
                     if (printerIdle && automationIdle && (!vaoc.is_started || canStart)) {
                         sessionButtons = vaoc.is_started ? [['Quit VAOC', 'session_end']] : [['Start VAOC', 'session_start']];
                     }
@@ -379,7 +390,7 @@
                     options.error = calibratedActions;
                     options.completed = calibratedActions;
                 }
-                renderButtons(options[state.state] || []);
+                renderButtons(sessionBusy ? [] : (options[state.state] || []));
             } catch (err) {
                 error.textContent = `Status unavailable: ${err.message}`;
                 renderButtons([]);

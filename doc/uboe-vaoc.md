@@ -56,7 +56,7 @@ Neither review proves the calibration or detection is accurate.
 flowchart TD
     A["Snapshot and expected nozzle diameter"] --> B["Find outer sock circle near image center"]
     B --> C{"Circle result?"}
-    C -- Missing --> D["Try red-sock color candidate"]
+    C -- Missing --> D["Try saturated-color candidate, independent of hue"]
     C -- Ambiguous --> H["Reject frame and request intervention"]
     C -- Valid --> E["Search for a partial hole circle near sock center"]
     D -- Unique candidate --> E
@@ -109,6 +109,7 @@ settle_seconds: 1
 allow_unverified_motion: False
 # full_auto: False  # experimental; requires allow_unverified_motion: True
 # review_url: /server/uboe_vaoc/review
+# prompt_mode: auto  # auto suppresses dialogs when the review iframe is configured; always keeps them
 # snapshot_archive_enabled: True
 # snapshot_archive_backend: local  # local (default) or nextcloud
 # snapshot_archive_dir: ~/printer_data/uboe_vaoc_snapshots
@@ -166,9 +167,12 @@ the two pixel-displacement-per-mm columns of matrix `S`. Invert `S` to obtain
 use. Measure `pixels_per_mm` independently at the nozzle plane, and use the
 actual visible circular boundary for `outer_diameter_mm`. The detector allows
 outer radii within 15% of the configured size; if the circle is incomplete,
-it can fall back to a red-sock color candidate. In the default mode every
-detection-driven move requires review.
-This fallback is not applicable to all sock colors or lighting conditions.
+it can fall back to a saturated-color candidate independent of hue. Low
+saturation socks and poor lighting may not work with the color fallback; the
+edge-based circle search still applies. Multiple plausible candidates are
+rejected. Sock color does not determine nozzle size: the saved `nozzle_sizes`
+is used for each tool. Every detection-driven move in the default mode requires
+review.
 The detector allows the hole to be off-center by `max_hole_offset_mm`; camera tilt and perspective
 may invalidate a single scale or matrix. Recalibrate after changing the camera,
 resolution, focus, or nozzle height. The saved RatOS `nozzle_sizes` provides
@@ -255,14 +259,23 @@ When idle, the review page also offers **Start VAOC** or **Quit VAOC** based on
 the live Klipper session state. These controls invoke `UBOE_VAOC_START` or
 `UBOE_VAOC_END` through guarded macros, may move the printer, and require
 confirmation. They are unavailable during automation, recovery, or printing.
-Quitting preserves the prior VAOC completion flag.
+Quitting preserves the prior VAOC completion flag. The request schedules the
+operation and returns before homing or movement finishes; monitor **Session
+action** and the live VAOC state for completion or errors. A network timeout
+does not prove an operation stopped, so check the state before retrying.
 
 To display the review page inside Mainsail's webcam panel, add a webcam in
 Interface Settings → Webcams with service **HTML Iframe**, stream URL
 `/server/uboe_vaoc/review`, and an empty snapshot URL. Select it from the
 webcam panel's menu; the embedded page may need scrolling. This creates a
 Moonraker webcam entry, but it is not a camera and cannot provide snapshots
-for timelapses. Mainsail prompts do not automatically open the panel.
+for timelapses. With the default `prompt_mode: auto`, an enabled iframe entry
+with the matching relative review URL suppresses automatic Mainsail dialogs;
+status updates and console notices remain available. A configured iframe is
+not necessarily selected or visible, so select it in Mainsail to receive the
+review controls. Set `prompt_mode: always` to keep automatic dialogs, or run
+`UBOE_AUTO_VAOC_SHOW` to explicitly reopen the current dialog. Mainsail prompts
+do not automatically open the panel.
 
 Each nozzle measurement uses three snapshots; if any pair differs by
 `repeatability_mm` or more in calibrated XY, the run pauses for intervention.
@@ -304,7 +317,9 @@ Full-auto skips intermediate correction approvals but retains motion limits,
 repeatability checks, abort/recovery, and final approval. Each detected frame
 must have an outer circle, adequate edge support, and two hole-fit diameter
 estimates within 20% of the configured nozzle size; mismatches or failed
-detections pause for intervention before a correction.
+detections pause for intervention before a correction. The saturated-color
+fallback also pauses full-auto for intervention; it has not been validated
+for autonomous motion.
 
 The two fits share a size prior and are not independent measurements; they can
 agree on an incorrect feature or fail to detect a wrong nozzle. The edge score

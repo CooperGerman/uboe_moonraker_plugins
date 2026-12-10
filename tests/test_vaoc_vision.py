@@ -176,6 +176,32 @@ class VisionTests(unittest.TestCase):
         self.assertAlmostEqual(result["center"][0], 505, delta=3)
         self.assertTrue(result["requires_confirmation"])
 
+    def test_colored_outer_fallback_is_not_tied_to_hue(self):
+        for color in ((40, 40, 180), (180, 40, 40), (40, 180, 40), (180, 40, 180)):
+            with self.subTest(color=color):
+                image = np.full((800, 960, 3), 40, dtype=np.uint8)
+                cv2.circle(image, (480, 400), 200, color, -1)
+                cv2.circle(image, (480, 400), 160, (170, 170, 170), -1)
+                cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
+                with patch.object(self.vision, "choose_circle", side_effect=ValueError("weak circle")):
+                    result = self.vision.detect(image, 100, 4, 0.4)
+                self.assertAlmostEqual(result["outer"][2], 200, delta=2)
+                self.assertEqual(result["outer_method"], "saturated_color")
+                self.assertTrue(result["requires_confirmation"])
+
+    def test_colored_outer_fallback_rejects_multiple_candidates(self):
+        image = np.full((500, 700, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (200, 250), 90, (180, 40, 40), -1)
+        cv2.circle(image, (500, 250), 90, (40, 180, 40), -1)
+        with self.assertRaisesRegex(self.vision.AmbiguousCircleError, "Ambiguous"):
+            self.vision.choose_saturated_outer(image, 90, (350, 250), 250)
+
+    def test_colored_outer_fallback_rejects_grayscale_objects(self):
+        image = np.full((500, 700, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (350, 250), 90, (180, 180, 180), -1)
+        with self.assertRaisesRegex(ValueError, "colored outer nozzle"):
+            self.vision.choose_saturated_outer(image, 90, (350, 250), 250)
+
     def test_ambiguous_outer_circle_is_not_overridden_by_red_fallback(self):
         image = np.full((800, 960, 3), 40, dtype=np.uint8)
         cv2.circle(image, (480, 400), 200, (40, 40, 180), -1)

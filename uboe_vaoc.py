@@ -9,6 +9,7 @@ import logging
 import math
 import pathlib
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
@@ -49,6 +50,8 @@ def validate_full_auto_detection(result: dict[str, Any], expected_nozzle: float)
     candidates = result.get("nozzle_diameter_candidates_mm")
     outer = result.get("outer")
     support = result.get("edge_support")
+    if result.get("outer_method") != "circle":
+        raise DetectionError("Full-auto requires an edge-detected outer circle; color fallback needs review")
     if (not isinstance(outer, (list, tuple)) or len(outer) != 3
             or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in outer)
             or outer[2] <= 0):
@@ -187,6 +190,9 @@ class UboeVaoc:
         self.snapshot_url = config.get("snapshot_url", "http://127.0.0.1:8080/?action=snapshot")
         self.python = config.get("vision_python", "/usr/bin/python3")
         self.review_url = config.get("review_url", "/server/uboe_vaoc/review").replace("\n", "").replace("\r", "")
+        self.prompt_mode = config.get("prompt_mode", "auto")
+        if self.prompt_mode not in ("auto", "always"):
+            raise config.error("prompt_mode must be auto or always")
         self.worker = pathlib.Path(__file__).resolve().parent / "tools" / "vaoc_vision.py"
         self.review_page = pathlib.Path(__file__).resolve().parent / "web" / "vaoc-review.html"
         self.archive = None
@@ -230,7 +236,10 @@ class UboeVaoc:
         self.task: asyncio.Task | None = None
         self.decision = asyncio.Queue(maxsize=1)
         self.action_pending = False
+        self.prompt_open = False
         self.session_in_progress = False
+        self.session_task: asyncio.Task | None = None
+        self.session_status: dict[str, str] | None = None
         self.original: dict[str, float] | None = None
         self.server.register_remote_method("uboe_vaoc_auto_start", self.remote_start)
         self.server.register_remote_method("uboe_vaoc_auto_align", self.remote_align)
@@ -281,6 +290,10 @@ class UboeVaoc:
     async def get_status(self, request: WebRequest):
         status = dict(self.status)
         status["allow_unverified_motion_default"] = self.defaults["allow_unverified_motion"]
+        status["review_iframe_configured"] = self.has_review_iframe()
+        status["prompt_mode"] = self.prompt_mode
+        if self.session_status is not None:
+            status["session_control"] = dict(self.session_status)
         if self.calibration is not None:
             status["stored_calibration"] = self.calibration
         if self.archive is not None:
@@ -295,8 +308,34 @@ class UboeVaoc:
     async def get_review(self, request: WebRequest):
         return self.review_page.read_text(encoding="utf-8")
 
-    def show_prompt(self):
+    def has_review_iframe(self) -> bool:
+        manager = self.server.lookup_component("webcam", None)
+        if manager is None or not callable(getattr(manager, "get_webcams", None)):
+            return False
+        webcams = manager.get_webcams()
+        if not isinstance(webcams, dict):
+            return False
+        review = urlsplit(self.review_url)
+        for webcam in webcams.values():
+            stream_url = getattr(webcam, "stream_url", None)
+            if (getattr(webcam, "enabled", False) is not True or
+                    getattr(webcam, "service", "").lower() != "iframe" or
+                    not isinstance(stream_url, str)):
+                continue
+            stream = urlsplit(stream_url)
+            same_relative_path = (not stream.scheme and not stream.netloc and
+                                  stream.path.startswith("/") and stream.path == review.path)
+            same_explicit_url = bool(review.scheme and review.netloc and stream_url == self.review_url)
+            if same_relative_path or same_explicit_url:
+                return True
+        return False
+
+    def show_prompt(self, force: bool = False):
         state = self.status["state"]
+        if not force and self.prompt_mode == "auto" and self.has_review_iframe():
+            message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
+            self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
+            return
         buttons = {
             "intervention": [("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                              ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
@@ -365,9 +404,15 @@ class UboeVaoc:
         lines.extend(("action:prompt_button_group_end", "action:prompt_show"))
         for line in lines:
             self.server.send_event("server:gcode_response", f"// {line}")
+        self.prompt_open = True
+
+    def close_prompt(self):
+        if self.prompt_open:
+            self.server.send_event("server:gcode_response", "// action:prompt_end")
+            self.prompt_open = False
 
     def remote_show(self):
-        self.show_prompt()
+        self.show_prompt(force=True)
 
     async def api_start(self, request: WebRequest):
         args = dict(request.get_args())
@@ -415,10 +460,12 @@ class UboeVaoc:
                     raise self.server.error("VAOC session state changed", 409)
                 if started and "xyz" not in status["toolhead"]["homed_axes"]:
                     raise self.server.error("Cannot end VAOC while axes are not homed", 409)
-                command = "_UBOE_VAOC_SESSION_START" if action == "session_start" else "_UBOE_VAOC_SESSION_END"
-                await self.klippy.run_gcode(command + "\nM400")
-            finally:
+                self.session_status = {"state": "starting" if action == "session_start" else "ending",
+                                       "message": "VAOC session command is running."}
+                self.session_task = asyncio.create_task(self.run_session_control(action))
+            except (Exception, asyncio.CancelledError):
                 self.session_in_progress = False
+                raise
             return
         if action == "discard_calibration":
             if (self.session_in_progress or self.action_pending or (self.task is not None and not self.task.done())
@@ -432,7 +479,7 @@ class UboeVaoc:
                 self.calibration = None
                 for key in ("pixels_per_mm", "outer_diameter_mm", "pixel_to_xy", "image_width", "image_height"):
                     self.defaults[key] = self.config_defaults[key]
-                self.server.send_event("server:gcode_response", "// action:prompt_end")
+                self.close_prompt()
                 self.status = {"state": "idle", "message": "Saved camera calibration discarded. No offsets or snapshots were changed."}
                 self.set_status("idle", self.status["message"])
             finally:
@@ -464,7 +511,7 @@ class UboeVaoc:
                 "accept_calibration": "accept",
             }[action]
             self.decision.put_nowait(queue_action)
-            self.server.send_event("server:gcode_response", "// action:prompt_end")
+            self.close_prompt()
             if queue_action == "abort":
                 self.set_status(self.status["state"], "Calibration abort requested.")
             return
@@ -474,7 +521,7 @@ class UboeVaoc:
             self.action_pending = True
             try:
                 await self.restore()
-                self.server.send_event("server:gcode_response", "// action:prompt_end")
+                self.close_prompt()
                 self.set_status("aborted", "Journaled values restored. VAOC was left open.")
             finally:
                 self.action_pending = False
@@ -497,7 +544,7 @@ class UboeVaoc:
             raise self.server.error("Action is not valid for the current VAOC state", 409)
         self.action_pending = True
         self.decision.put_nowait(action)
-        self.server.send_event("server:gcode_response", "// action:prompt_end")
+        self.close_prompt()
         if action == "abort" and self.status["state"] in ("starting", "running"):
             self.set_status(self.status["state"], "Abort requested; waiting for current operation.")
 
@@ -507,6 +554,19 @@ class UboeVaoc:
             if action == "abort":
                 raise AbortRequested()
             raise AlignmentError(f"Unexpected action while running: {action}")
+
+    async def run_session_control(self, action: str):
+        command = "_UBOE_VAOC_SESSION_START" if action == "session_start" else "_UBOE_VAOC_SESSION_END"
+        try:
+            await self.klippy.run_gcode(command + "\nM400")
+        except Exception as exc:
+            logging.exception("VAOC session command failed")
+            self.session_status = {"state": "error", "message": str(exc)}
+            self.server.send_event("server:gcode_response", f"!! VAOC session command failed: {exc}")
+        else:
+            self.session_status = {"state": "completed", "message": "VAOC session command completed."}
+        finally:
+            self.session_in_progress = False
 
     def remote_start(self, **overrides: Any):
         self._remote("start", overrides)
