@@ -705,14 +705,41 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("GUARDED_RESTORE" in command and "CONTROL_X=10.000000000000" in command
                             and "CONTROL_Y=20.000000000000" in command for command in commands))
 
+    async def test_t0_move_requires_review_of_fresh_capture_before_continuing(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("before", {"center": [490, 400], "radius": 20}, printer_state(0)),
+            ("after", {"center": [482, 400], "radius": 20}, printer_state(0)),
+            module.DetectionError("no hole"),
+        ])
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("awaiting_reference_center")
+        await self.component.action("approve")
+        await self.wait_for("awaiting_center_confirmation")
+        self.assertEqual(self.component.status["tool"], "T0")
+        self.assertEqual(self.component.status["images"], {"T0": "image"})
+        self.assertAlmostEqual(self.component.status["center_error_mm"], 0.02)
+        self.assertEqual(self.component.vision.await_args.args[0]["image"], "after")
+        self.assertEqual(self.component.capture.await_count, 2)
+        self.assertFalse(any("GUARDED_LOAD T=1" in call.args[0]
+                             for call in self.component.klippy.run_gcode.call_args_list))
+        await self.component.action("approve")
+        await self.wait_for("intervention")
+        await self.component.action("abort")
+        await task
+
     async def test_t0_reload_drift_requires_centering_again(self):
         self.component.capture = AsyncMock(side_effect=[
             ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
             ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+            ("after", {"center": [480, 400], "radius": 20}, printer_state(1)),
             ("image", {"center": [490, 400], "radius": 20}, printer_state(0)),
         ])
         task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
         await self.wait_for("awaiting_detection_confirmation")
+        await self.component.action("approve")
+        await self.wait_for("awaiting_center_confirmation")
+        self.assertEqual(self.component.status["tool"], "T1")
+        self.assertEqual(self.component.capture.await_args.kwargs["expected_position"], [9.9, 20.0, 30])
         await self.component.action("approve")
         await self.wait_for("awaiting_reference_center")
         self.assertEqual(self.component.status["correction_xy"], [-0.1, 0.0])
@@ -724,14 +751,17 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.capture = AsyncMock(side_effect=[
             ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
             ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+            ("after", {"center": [480, 400], "radius": 20}, printer_state(1)),
             ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
             ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
         ])
         task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
         await self.wait_for("awaiting_detection_confirmation")
         await self.component.action("approve")
+        await self.wait_for("awaiting_center_confirmation")
+        await self.component.action("approve")
         for _ in range(1000):
-            if self.component.capture.await_count >= 4 and self.component.status["state"] == "awaiting_detection_confirmation":
+            if self.component.capture.await_count >= 5 and self.component.status["state"] == "awaiting_detection_confirmation":
                 break
             await asyncio.sleep(0.001)
         else:
@@ -747,14 +777,17 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.capture = AsyncMock(side_effect=[
             reference([480, 400]), secondary([481, 400]),
             reference([490, 400]),
+            reference([480, 400]),
             reference([480, 400]), secondary([481, 400]),
             reference([480, 400]), secondary([481, 400]),
         ])
         task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
         await self.wait_for("awaiting_reference_center")
         await self.component.action("approve")
+        await self.wait_for("awaiting_center_confirmation")
+        await self.component.action("approve")
         await self.wait_for("awaiting_confirmation")
-        self.assertEqual(self.component.capture.await_count, 7)
+        self.assertEqual(self.component.capture.await_count, 8)
         self.assertEqual(self.component.status["stable_iterations"], 2)
         await self.component.action("abort")
         await task
@@ -794,6 +827,59 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.component.status["state"], "aborted")
         self.assertTrue(any("GUARDED_RESTORE" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
         self.assertFalse(any("GUARDED_END" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_manual_mode_approves_t1_move_even_with_motion_permission(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+        ])
+        options = module.parse_settings(DEFAULTS, {"allow_unverified_motion": True})
+        task = asyncio.create_task(self.component.run("align", options))
+        await self.wait_for("awaiting_detection_confirmation")
+        self.assertFalse(any("GUARDED_CORRECT" in call.args[0]
+                             for call in self.component.klippy.run_gcode.call_args_list))
+        await self.component.action("abort")
+        await task
+
+    async def test_post_move_review_rejects_position_changes(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("before", {"center": [490, 400], "radius": 20}, printer_state(0)),
+            ("after", {"center": [480, 400], "radius": 20}, printer_state(0)),
+        ])
+        changed = printer_state(0)
+        changed["gcode_move"]["gcode_position"][0] += 1
+        self.component.check_active = AsyncMock(side_effect=[printer_state(0), changed])
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("awaiting_reference_center")
+        await self.component.action("approve")
+        await self.wait_for("awaiting_center_confirmation")
+        with self.assertLogs(level="ERROR"):
+            await self.component.action("approve")
+            await task
+        self.assertEqual(self.component.status["state"], "error")
+        self.assertIn("changed during post-move review", self.component.status["message"])
+        self.assertTrue(any("GUARDED_RESTORE" in call.args[0]
+                            for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_post_move_retry_recaptures_without_motion(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("first", {"center": [480, 400]}, printer_state(1)),
+            ("second", {"center": [481, 400]}, printer_state(1)),
+        ])
+        task = asyncio.create_task(self.component.review_centered_position(
+            1, module.parse_settings(DEFAULTS, {}), [9.9, 20, 30]))
+        await self.wait_for("awaiting_center_confirmation")
+        await self.component.action("retry")
+        for _ in range(1000):
+            if self.component.capture.await_count == 2 and self.component.status["state"] == "awaiting_center_confirmation":
+                break
+            await asyncio.sleep(0.001)
+        else:
+            self.fail("Post-move image was not recaptured")
+        self.assertEqual(self.component.vision.await_args.args[0]["image"], "second")
+        self.component.klippy.run_gcode.assert_not_awaited()
+        await self.component.action("approve")
+        await task
 
     async def test_detection_failure_does_not_move_and_can_abort(self):
         self.component.capture = AsyncMock(side_effect=module.DetectionError("no hole"))
@@ -877,6 +963,45 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
             _, result, _ = await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
         self.assertEqual(result["center"], [481, 400])
         self.assertTrue(result["requires_confirmation"])
+
+    async def test_capture_waits_at_least_two_seconds_and_honors_longer_setting(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "width": 960, "height": 800,
+        })
+        for configured, expected in ((0.2, 2.0), (3.0, 3.0)):
+            with self.subTest(configured=configured), \
+                    patch.object(module, "AsyncHTTPClient", return_value=http), \
+                    patch.object(module.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+                options = module.parse_settings(DEFAULTS, {"settle_seconds": configured})
+                self.assertEqual(options["settle_seconds"], expected)
+                await self.component.capture(0, options)
+                sleep.assert_awaited_once_with(expected)
+
+    async def test_calibration_capture_waits_at_least_two_seconds(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.vision = AsyncMock(return_value={"center": [480, 400], "width": 960, "height": 800})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock) as sleep:
+            await self.component.capture_calibration_snapshot(0)
+            sleep.assert_awaited_once_with(2.0)
+
+    async def test_post_move_capture_requires_exact_expected_position(self):
+        moved = printer_state(1)
+        moved["gcode_move"]["gcode_position"][0] = 9.9
+        self.component.check_active = AsyncMock(return_value=moved)
+        self.component.vision = AsyncMock(return_value={"center": [480, 400], "width": 960, "height": 800})
+        http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
+        options = module.parse_settings(DEFAULTS, {})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.AlignmentError, "expected VAOC position"):
+                await self.component.capture(1, options)
+            await self.component.capture(1, options, expected_position=[9.9, 20, 30])
+            with self.assertRaisesRegex(module.AlignmentError, "expected VAOC position"):
+                await self.component.capture(1, options, expected_position=[9.8, 20, 30])
 
     async def test_failed_detection_still_archives_original_snapshot(self):
         response = Mock(body=b"raw snapshot")

@@ -157,6 +157,7 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     for valid, name in checks:
         if not valid:
             raise AlignmentError(f"Invalid {name}")
+    result["settle_seconds"] = max(2.0, result["settle_seconds"])
     return result
 
 
@@ -225,7 +226,7 @@ class UboeVaoc:
             "repeatability_mm": config.getfloat("repeatability_mm", None),
             "max_step_mm": config.getfloat("max_step_mm", 0.5),
             "max_total_mm": config.getfloat("max_total_mm", 2),
-            "settle_seconds": config.getfloat("settle_seconds", 1),
+            "settle_seconds": config.getfloat("settle_seconds", 2),
             "pixels_per_mm": config.getfloat("pixels_per_mm", 0),
             "outer_diameter_mm": config.getfloat("outer_diameter_mm", 0),
             "max_hole_offset_mm": config.getfloat("max_hole_offset_mm", 1.5),
@@ -284,7 +285,7 @@ class UboeVaoc:
         notification = {k: v for k, v in self.status.items()
                 if k not in ("images", "calibration_images")}
         self.server.send_event("uboe_vaoc:status", notification)
-        if state in ("intervention", "awaiting_reference_center", "awaiting_detection_confirmation", "awaiting_confirmation",
+        if state in ("intervention", "awaiting_reference_center", "awaiting_detection_confirmation", "awaiting_center_confirmation", "awaiting_confirmation",
                      "recovery", "awaiting_calibration_reference", "awaiting_calibration_x",
                      "awaiting_calibration_return_x", "awaiting_calibration_y",
                      "awaiting_calibration_return_y", "awaiting_calibration_confirmation",
@@ -352,6 +353,9 @@ class UboeVaoc:
             "awaiting_detection_confirmation": [("Approve correction", "UBOE_AUTO_VAOC_APPROVE", "warning"),
                                                  ("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                                                  ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
+            "awaiting_center_confirmation": [("Approve result", "UBOE_AUTO_VAOC_APPROVE", "primary"),
+                                               ("Retry", "UBOE_AUTO_VAOC_RETRY", "warning"),
+                                               ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
             "awaiting_confirmation": [("Accept alignment", "UBOE_AUTO_VAOC_ACCEPT", "primary"),
                                       ("Retry", "UBOE_AUTO_VAOC_RETRY", "warning"),
                                       ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
@@ -404,7 +408,9 @@ class UboeVaoc:
             f"action:prompt_text Review images: {self.review_url}",
             "action:prompt_text If the address is relative, open it on the Mainsail host.",
         ]
-        if "residual_mm" in self.status:
+        if state == "awaiting_center_confirmation":
+            lines.append(f"action:prompt_text Post-move camera-center error: {self.status['center_error_mm']:.4f} mm")
+        elif "residual_mm" in self.status:
             lines.append(f"action:prompt_text Measured XY residual: {self.status['residual_mm']:.4f} mm")
         lines.append("action:prompt_button_group_start")
         lines.extend(f"action:prompt_button {label}|{command}|{color}" for label, command, color in buttons)
@@ -545,6 +551,7 @@ class UboeVaoc:
             "intervention": {"retry", "abort"},
             "awaiting_reference_center": {"approve", "retry", "abort"},
             "awaiting_detection_confirmation": {"approve", "retry", "abort"},
+            "awaiting_center_confirmation": {"approve", "retry", "abort"},
             "awaiting_confirmation": {"accept", "retry", "abort"},
         }
         if action not in allowed.get(self.status["state"], set()) or self.action_pending:
@@ -846,7 +853,7 @@ class UboeVaoc:
     async def capture_calibration_snapshot(self, tool: int):
         before = await self.check_active(tool)
         await self.klippy.run_gcode("M400")
-        await asyncio.sleep(float(self.defaults["settle_seconds"]))
+        await asyncio.sleep(max(2.0, float(self.defaults["settle_seconds"])))
         before = await self.check_active(tool)
         position = before["gcode_move"]["gcode_position"]
         variables = before["save_variables"]["variables"]
@@ -927,16 +934,18 @@ class UboeVaoc:
             raise AlignmentError("Active carriage does not match the selected tool")
         return status
 
-    async def capture(self, tool: int, options: dict[str, Any]):
+    async def capture(self, tool: int, options: dict[str, Any], expected_position=None):
         await self.check_active(tool)
         await self.klippy.run_gcode("M400")
-        await asyncio.sleep(options["settle_seconds"])
+        await asyncio.sleep(max(2.0, options["settle_seconds"]))
         before = await self.check_active(tool)
         variables = before["save_variables"]["variables"]
         position = before["gcode_move"]["gcode_position"]
-        if any(abs(position[i] - float(variables[key])) > 0.0001 for i, key in
-               enumerate(("idex_xcontrolpoint", "idex_ycontrolpoint", "idex_zcontrolpoint"))):
-            raise AlignmentError("Tool is not at the saved VAOC control point")
+        if expected_position is None:
+            expected_position = [float(variables[key]) for key in
+                                 ("idex_xcontrolpoint", "idex_ycontrolpoint", "idex_zcontrolpoint")]
+        if any(abs(position[i] - expected_position[i]) > 0.0001 for i in range(3)):
+            raise AlignmentError("Tool is not at the expected VAOC position")
         sizes = variables.get("nozzle_sizes")
         if not isinstance(sizes, (list, tuple)) or len(sizes) <= tool:
             raise AlignmentError("saved_variables.nozzle_sizes is missing for the active tool")
@@ -1031,6 +1040,44 @@ class UboeVaoc:
         await self.database.delete_item("uboe_vaoc", "pending")
         self.original = None
 
+    async def review_centered_position(self, tool: int, options: dict[str, Any], expected_position):
+        while True:
+            self.set_status("running", f"Measuring T{tool} after the correction.", images={})
+            try:
+                image, detection, measured = await self.capture(tool, options, expected_position=expected_position)
+            except DetectionError as exc:
+                self.set_status("intervention", str(exc), tool=f"T{tool}")
+                if await self.decision.get() == "abort":
+                    raise AbortRequested()
+                self.action_pending = False
+                continue
+            self.check_abort()
+            nozzle = measured["save_variables"]["variables"]["nozzle_sizes"][tool]
+            result = await self.vision({
+                "operation": "calibration_preview", "image": image,
+                "pixel_to_xy": options["pixel_to_xy"],
+                "reference": [options["image_width"] / 2, options["image_height"] / 2],
+                "point": detection["center"], "hole_diameter_mm": nozzle,
+                "outer_diameter_mm": options["outer_diameter_mm"],
+            })
+            self.check_abort()
+            self.set_status("awaiting_center_confirmation", f"Review T{tool} after the correction.",
+                            tool=f"T{tool}", images={f"T{tool}": result["preview"]},
+                            center_error_mm=math.hypot(*camera_center_offset(detection["center"], options)))
+            choice = await self.decision.get()
+            if choice == "abort":
+                raise AbortRequested()
+            self.action_pending = False
+            if choice == "retry":
+                continue
+            self.set_status("running", f"Checking T{tool} after review.")
+            current = await self.check_active(tool)
+            if (current["gcode_move"]["gcode_position"] != measured["gcode_move"]["gcode_position"] or
+                    current["save_variables"]["variables"] != measured["save_variables"]["variables"]):
+                raise AlignmentError("Printer position or saved variables changed during post-move review")
+            self.check_abort()
+            return
+
     async def run(self, mode: str, options: dict[str, Any]):
         try:
             self.check_abort()
@@ -1109,6 +1156,9 @@ class UboeVaoc:
                         total += center_step
                         centering_attempts += 1
                         stable = 0
+                        if not options["full_auto"]:
+                            expected = [position[0] + center_x, position[1] + center_y, position[2]]
+                            await self.review_centered_position(0, options, expected)
                         continue
                     await self.check_active(0)
                     await self.klippy.run_gcode("_UBOE_VAOC_GUARDED_LOAD T=1\nM400")
@@ -1197,9 +1247,7 @@ class UboeVaoc:
                 if total + step > options["max_total_mm"]:
                     raise AlignmentError("Correction exceeds configured safety limit")
                 self.status["correction_xy"] = [x, y]
-                if (not options["full_auto"] and
-                    (not options["allow_unverified_motion"] or
-                     t0.get("requires_confirmation") or t1.get("requires_confirmation"))):
+                if not options["full_auto"]:
                     previews = {}
                     for tool, image, detection in ((0, image0, t0), (1, image1, t1)):
                         nozzle = status0["save_variables"]["variables"]["nozzle_sizes"][tool]
@@ -1244,6 +1292,9 @@ class UboeVaoc:
                     f"CONTROL_Z={saved['idex_zcontrolpoint']:.9f}"
                 )
                 total += step
+                if not options["full_auto"]:
+                    expected = [position[0] + x, position[1] + y, position[2]]
+                    await self.review_centered_position(1, options, expected)
             raise AlignmentError("Alignment did not converge within the iteration limit")
         except AbortRequested:
             try:

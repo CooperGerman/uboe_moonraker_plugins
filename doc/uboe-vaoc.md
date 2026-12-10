@@ -105,7 +105,7 @@ tolerance_mm: 0.03
 # repeatability_mm: 0.015  # optional; defaults to half of tolerance_mm
 max_step_mm: 0.5
 max_total_mm: 2
-settle_seconds: 1
+settle_seconds: 2
 allow_unverified_motion: False
 # full_auto: False  # experimental; requires allow_unverified_motion: True
 # review_url: /server/uboe_vaoc/review
@@ -210,6 +210,8 @@ The transform uses the measured machine XY position at each capture, rather
 than assuming the requested jog distance was achieved exactly. Both samples
 must be positive, axis-aligned movements between 0.1 and 1 mm. Calibration
 captures are archived before image recognition.
+Alignment and calibration wait at least two seconds after motion completes
+before capturing; `settle_seconds` can request a longer delay.
 
 The proposed `pixel_to_xy` matrix and `pixels_per_mm` value are shown for
 review. Accepting stores them in Moonraker's database and applies them without
@@ -297,6 +299,9 @@ error and the relative nozzle error strictly below `tolerance_mm`. T0 is
 rechecked and recentered if necessary after each selection; T1 is likewise
 rechecked and corrected after each selection. T0 centering changes the saved
 XY control point; acceptance retains the new control point and nozzle offsets.
+In manual mode, each correction is approved before motion, then a fresh image
+is shown for post-move review before another correction or tool change. Retry
+captures another image without moving; abort restores the journaled values.
 Corrections are limited to `max_step_mm` each and `max_total_mm` cumulatively.
 Only after explicit acceptance does the start mode end VAOC; align mode leaves
 the existing session open. Abort or an error attempts to restore the original
