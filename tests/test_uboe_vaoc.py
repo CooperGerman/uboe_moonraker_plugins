@@ -106,6 +106,7 @@ class SettingsTests(unittest.TestCase):
                 {**result, "edge_support": 0.3},
                 {**result, "outer": None},
                 {**result, "outer_method": "saturated_color"},
+                {**result, "outer_method": "targeted_circle"},
                 {**result, "nozzle_diameter_candidates_mm": [0.4]},
         ):
             with self.subTest(invalid=invalid), self.assertRaises(module.DetectionError):
@@ -428,6 +429,24 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
                 return
             await asyncio.sleep(0.001)
         self.fail(f"Expected {state}, got {self.component.status}")
+
+    async def test_configured_ring_diameter_overrides_saved_calibration(self):
+        calibration = {"outer_diameter_mm": 12.5, "pixels_per_mm": 120}
+        self.component.config_defaults["outer_diameter_mm"] = 10.0
+        self.component.defaults["outer_diameter_mm"] = 10.0
+        self.component.database.get_item = AsyncMock(side_effect=[None, calibration])
+        await self.component.component_init()
+        self.assertEqual(self.component.defaults["outer_diameter_mm"], 10.0)
+        self.assertEqual(self.component.defaults["pixels_per_mm"], 120)
+        self.assertEqual(self.component.calibration, calibration)
+
+    async def test_saved_ring_diameter_used_when_not_configured(self):
+        calibration = {"outer_diameter_mm": 12.5}
+        self.component.config_defaults["outer_diameter_mm"] = 0
+        self.component.defaults["outer_diameter_mm"] = 0
+        self.component.database.get_item = AsyncMock(side_effect=[None, calibration])
+        await self.component.component_init()
+        self.assertEqual(self.component.defaults["outer_diameter_mm"], 12.5)
 
     async def test_calibration_endpoint_extracts_jog_mm_from_arguments(self):
         self.component.start_calibration = Mock()

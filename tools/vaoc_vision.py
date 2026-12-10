@@ -33,15 +33,15 @@ def edge_support(edges, circle):
     return float(np.count_nonzero(edges[ys[valid], xs[valid]])) / len(angles)
 
 
-def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
+def choose_circle(gray, radius, center, search_radius, label, min_support=0.60, targeted=False):
     blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
     edges = cv2.Canny(blurred, 50, 140)
     edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8))
     circles = cv2.HoughCircles(
         blurred, cv2.HOUGH_GRADIENT, dp=1, minDist=max(radius * 0.6, 8),
-        param1=100, param2=max(12, min(35, radius * 0.35)),
-        minRadius=max(3, int(radius * 0.75)),
-        maxRadius=max(4, int(radius * 1.25)),
+        param1=100, param2=max(12, min(25 if targeted else 35, radius * 0.35)),
+        minRadius=max(3, int(radius * (0.85 if targeted else 0.75))),
+        maxRadius=max(4, int(radius * (1.15 if targeted else 1.25))),
     )
     candidates = []
     if circles is not None:
@@ -200,8 +200,15 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
     except AmbiguousCircleError:
         raise
     except ValueError:
-        outer = choose_saturated_outer(small, outer_radius, center, outer_search)
-        outer_method = "saturated_color"
+        try:
+            outer = choose_circle(gray, outer_radius, center, outer_search,
+                                  "outer nozzle", min_support=0.55, targeted=True)
+            outer_method = "targeted_circle"
+        except AmbiguousCircleError:
+            raise
+        except ValueError:
+            outer = choose_saturated_outer(small, outer_radius, center, outer_search)
+            outer_method = "saturated_color"
     _, ox, oy, outer_r = outer
     ox, oy, outer_r = ox / scale, oy / scale, outer_r / scale
     radius = nozzle_diameter * pixels_per_mm / 2

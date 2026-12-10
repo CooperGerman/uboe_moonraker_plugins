@@ -158,6 +158,35 @@ class VisionTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "outer nozzle"):
                 self.vision.choose_circle(image, 200, (480, 400), 280, "outer nozzle")
 
+    def test_outer_circle_search_targets_configured_boundary(self):
+        image = np.full((800, 960), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 150, 240, 3)
+        circles = np.array([[[480, 400, 150]]], dtype=np.float32)
+        with patch.object(cv2, "HoughCircles", return_value=circles) as hough:
+            self.vision.choose_circle(image, 150, (480, 400), 280, "outer nozzle", targeted=True)
+        self.assertEqual(hough.call_args.kwargs["minRadius"], 127)
+        self.assertEqual(hough.call_args.kwargs["maxRadius"], 172)
+        self.assertEqual(hough.call_args.kwargs["param2"], 25)
+
+    def test_targeted_circle_fallback_requires_review(self):
+        image = np.full((800, 960, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 150, (170, 170, 170), -1)
+        cv2.circle(image, (480, 400), 150, (240, 240, 240), 3)
+        cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
+        with patch.object(self.vision, "choose_circle", side_effect=[
+                ValueError("weak circle"), (0.7, 480, 400, 150)]):
+            result = self.vision.detect(image, 100, 3, 0.4)
+        self.assertEqual(result["outer_method"], "targeted_circle")
+        self.assertTrue(result["requires_confirmation"])
+
+    def test_ambiguous_targeted_circle_is_not_overridden_by_color_fallback(self):
+        image = np.full((800, 960, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 150, (40, 40, 180), -1)
+        with patch.object(self.vision, "choose_circle", side_effect=[
+                ValueError("weak circle"), self.vision.AmbiguousCircleError("Ambiguous targeted circle")]):
+            with self.assertRaisesRegex(self.vision.AmbiguousCircleError, "Ambiguous targeted"):
+                self.vision.detect(image, 100, 3, 0.4)
+
     def test_red_outer_fallback_always_requires_review(self):
         image = np.full((800, 960, 3), 40, dtype=np.uint8)
         cv2.circle(image, (480, 400), 200, (40, 40, 180), -1)
@@ -165,10 +194,10 @@ class VisionTests(unittest.TestCase):
         cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
         original = self.vision.choose_circle
 
-        def no_outer(gray, radius, center, search_radius, label, min_support=0.60):
+        def no_outer(gray, radius, center, search_radius, label, min_support=0.60, targeted=False):
             if label == "outer nozzle":
                 raise ValueError("No sufficiently complete outer nozzle circle found")
-            return original(gray, radius, center, search_radius, label, min_support)
+            return original(gray, radius, center, search_radius, label, min_support, targeted)
 
         with patch.object(self.vision, "choose_circle", side_effect=no_outer):
             result = self.vision.detect(image, 100, 4, 0.4)

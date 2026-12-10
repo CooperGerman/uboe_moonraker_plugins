@@ -51,7 +51,7 @@ def validate_full_auto_detection(result: dict[str, Any], expected_nozzle: float)
     outer = result.get("outer")
     support = result.get("edge_support")
     if result.get("outer_method") != "circle":
-        raise DetectionError("Full-auto requires an edge-detected outer circle; color fallback needs review")
+        raise DetectionError("Full-auto requires a standard edge-detected outer circle; fallback needs review")
     if (not isinstance(outer, (list, tuple)) or len(outer) != 3
             or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in outer)
             or outer[2] <= 0):
@@ -266,6 +266,8 @@ class UboeVaoc:
         self.calibration = await self.database.get_item("uboe_vaoc", "calibration", None)
         if isinstance(self.calibration, dict):
             for key in ("pixels_per_mm", "outer_diameter_mm", "pixel_to_xy", "image_width", "image_height"):
+                if key == "outer_diameter_mm" and self.config_defaults[key]:
+                    continue
                 if key in self.calibration:
                     self.defaults[key] = self.calibration[key]
         if self.original is not None:
