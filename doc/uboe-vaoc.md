@@ -220,7 +220,10 @@ snapshots in the archive remain unmodified.
 
 The transform uses the measured machine XY position at each capture, rather
 than assuming the requested jog distance was achieved exactly. Both samples
-must be positive, axis-aligned movements between 0.1 and 1 mm. Calibration
+must be positive, axis-aligned movements between 0.1 and 2 mm. The review page
+defaults to 0.5 mm and asks for path-clear confirmation above 1 mm. Before
+selecting a larger jog, verify the full path is clear and the nozzle remains
+visible to the camera. Calibration
 captures are archived before image recognition.
 Alignment and calibration wait at least two seconds after motion completes
 before capturing; `settle_seconds` can request a longer delay.

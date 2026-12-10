@@ -618,8 +618,8 @@ class UboeVaoc:
             distance = float(jog_mm)
         except (TypeError, ValueError) as exc:
             raise AlignmentError("Calibration jog distance must be numeric") from exc
-        if not math.isfinite(distance) or not 0.1 <= distance <= 1:
-            raise AlignmentError("Calibration jog distance must be between 0.1 and 1 mm")
+        if not math.isfinite(distance) or not 0.1 <= distance <= 2:
+            raise AlignmentError("Calibration jog distance must be between 0.1 and 2 mm")
         allow_auto = (self.defaults["allow_unverified_motion"] if allow_unverified_motion is None
                       else allow_unverified_motion)
         if isinstance(allow_auto, str):
@@ -667,13 +667,19 @@ class UboeVaoc:
                 origin = await self.capture_calibration_snapshot(0)
                 origin_center = origin["center"]
                 origin_xy = origin["machine_xy"]
+                provisional_ppm = float(self.defaults["pixels_per_mm"])
+                if not 5 <= provisional_ppm <= 5000:
+                    provisional_ppm = 160
+                image_center = [origin["width"] / 2, origin["height"] / 2]
+                origin_offset = math.dist(origin_center, image_center) / provisional_ppm
+                sample_search_radius = max(1.5, origin_offset + jog_mm + 0.25)
 
                 if automatic_jogs:
                     await self.run_calibration_jog(jog_mm, 0)
-                    x_sample = await self.capture_calibration_snapshot(0)
+                    x_sample = await self.capture_calibration_snapshot(0, search_radius_mm=sample_search_radius)
                     await self.run_calibration_jog(-jog_mm, 0)
                     await self.run_calibration_jog(0, jog_mm)
-                    y_sample = await self.capture_calibration_snapshot(0)
+                    y_sample = await self.capture_calibration_snapshot(0, search_radius_mm=sample_search_radius)
                     await self.run_calibration_jog(0, -jog_mm)
                     await self.confirm_calibration_origin(origin_xy)
                 else:
@@ -685,7 +691,7 @@ class UboeVaoc:
                     if choice == "abort":
                         self.set_status("aborted", "Calibration aborted; return T0 to the VAOC origin manually.")
                         return
-                    x_sample = await self.capture_calibration_snapshot(0)
+                    x_sample = await self.capture_calibration_snapshot(0, search_radius_mm=sample_search_radius)
                     choice = await self.wait_calibration_action(
                         "awaiting_calibration_return_x",
                         "Return T0 to the captured origin, then confirm before the Y jog.",
@@ -703,7 +709,7 @@ class UboeVaoc:
                     if choice == "abort":
                         self.set_status("aborted", "Calibration aborted; return T0 to the VAOC origin manually.")
                         return
-                    y_sample = await self.capture_calibration_snapshot(0)
+                    y_sample = await self.capture_calibration_snapshot(0, search_radius_mm=sample_search_radius)
                     choice = await self.wait_calibration_action(
                         "awaiting_calibration_return_y",
                         "Return T0 to the captured origin, then confirm the measurements.",
@@ -720,13 +726,13 @@ class UboeVaoc:
                            x_sample["machine_xy"][1] - origin_xy[1]]
                 y_delta = [y_sample["machine_xy"][0] - origin_xy[0],
                            y_sample["machine_xy"][1] - origin_xy[1]]
-                if (not 0.1 <= x_delta[0] <= 1 or abs(x_delta[1]) > 0.05
-                        or not 0.1 <= y_delta[1] <= 1 or abs(y_delta[0]) > 0.05):
+                if (not 0.1 <= x_delta[0] <= 2 or abs(x_delta[1]) > 0.05
+                    or not 0.1 <= y_delta[1] <= 2 or abs(y_delta[0]) > 0.05):
                     raise AlignmentError("Calibration samples must be positive, axis-aligned X and Y jogs")
                 x_distance = math.dist(origin_xy, x_sample["machine_xy"])
                 y_distance = math.dist(origin_xy, y_sample["machine_xy"])
-                if not 0.1 <= x_distance <= 1 or not 0.1 <= y_distance <= 1:
-                    raise AlignmentError("Measured calibration jogs must each be between 0.1 and 1 mm")
+                if not 0.1 <= x_distance <= 2 or not 0.1 <= y_distance <= 2:
+                    raise AlignmentError("Measured calibration jogs must each be between 0.1 and 2 mm")
                 pixels_per_mm = (
                     math.dist(origin_center, x_sample["center"]) / x_distance
                     + math.dist(origin_center, y_sample["center"]) / y_distance
@@ -799,11 +805,13 @@ class UboeVaoc:
                     position = status["gcode_move"]["gcode_position"]
                     dx, dy = origin_xy[0] - position[0], origin_xy[1] - position[1]
                     if math.hypot(dx, dy) > 0.02:
-                        if abs(dx) > 1 or abs(dy) > 1:
+                        if abs(dx) > 2 or abs(dy) > 2:
                             raise AlignmentError("Cannot safely return automatic calibration jog to origin")
                         await self.run_calibration_jog(dx, dy)
-                except Exception:
+                except Exception as exc:
                     logging.exception("Could not return T0 to the calibration origin")
+                    message = self.status.get("message", "Assisted calibration stopped.")
+                    self.set_status("error", f"{message} Automatic return failed: {exc}. Verify T0 position before continuing.")
 
     async def wait_calibration_action(self, state: str, message: str, **values: Any):
         self.action_pending = False
@@ -860,7 +868,7 @@ class UboeVaoc:
         if int(status["gcode_macro RatOS"]["default_toolhead"]) != 0:
             raise AlignmentError("Automatic alignment currently requires T0 as the default tool")
 
-    async def capture_calibration_snapshot(self, tool: int):
+    async def capture_calibration_snapshot(self, tool: int, search_radius_mm: float = 1.5):
         before = await self.check_active(tool)
         await self.klippy.run_gcode("M400")
         await asyncio.sleep(max(2.0, float(self.defaults["settle_seconds"])))
@@ -869,9 +877,9 @@ class UboeVaoc:
         variables = before["save_variables"]["variables"]
         if abs(position[2] - float(variables["idex_zcontrolpoint"])) > 0.0001:
             raise AlignmentError("Calibration toolhead Z changed from the VAOC control point")
-        if (abs(position[0] - float(variables["idex_xcontrolpoint"])) > 1.01
-                or abs(position[1] - float(variables["idex_ycontrolpoint"])) > 1.01):
-            raise AlignmentError("Calibration jog exceeded the one-millimeter bound")
+        if (abs(position[0] - float(variables["idex_xcontrolpoint"])) > 2.01
+                or abs(position[1] - float(variables["idex_ycontrolpoint"])) > 2.01):
+            raise AlignmentError("Calibration jog exceeded the two-millimeter bound")
         response = await AsyncHTTPClient().fetch(
             HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
                         headers={"Cache-Control": "no-cache"})
@@ -906,7 +914,7 @@ class UboeVaoc:
             "operation": "calibration_detect", "image": image,
             "pixels_per_mm": provisional_ppm,
             "nozzle_diameter": nozzle,
-            "search_radius_mm": 1.5,
+            "search_radius_mm": search_radius_mm,
         })
         if "error" in result:
             preview = result.get("preview")

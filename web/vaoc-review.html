@@ -34,6 +34,7 @@
         img { display: block; width: 100%; }
         figure { margin: 0; }
         button { padding: .6rem 1rem; cursor: pointer; }
+        #calibration-settings input { box-sizing: border-box; display: block; width: 100%; margin-top: .35rem; padding: .4rem; }
         button:disabled { cursor: not-allowed; }
         #error { color: #ff8e8e; white-space: pre-wrap; }
     </style>
@@ -69,6 +70,10 @@
         <div class="review-controls">
             <div id="session-actions"></div>
             <label><input id="full-auto" type="checkbox"> Full auto (experimental; no per-move approval)</label>
+            <div id="calibration-settings" hidden>
+                <label for="calibration-jog">Calibration jog (mm)</label>
+                <input id="calibration-jog" type="number" min="0.1" max="2" step="0.1" value="0.5" inputmode="decimal">
+            </div>
             <div id="actions"></div>
             <p id="error" role="alert"></p>
             <p id="instructions">The crosshair marks the T0 reference in both images. Check that the detected hole is correct.</p>
@@ -114,6 +119,15 @@
         let pending = false;
 
         async function sendAction(action) {
+            let calibrationJog = null;
+            if (action === 'start_calibration') {
+                calibrationJog = Number(document.getElementById('calibration-jog').value);
+                if (!Number.isFinite(calibrationJog) || calibrationJog < 0.1 || calibrationJog > 2) {
+                    error.textContent = 'Calibration jog must be between 0.1 and 2 mm.';
+                    return;
+                }
+                if (calibrationJog > 1 && !confirm(`Calibration will jog T0 up to ${calibrationJog.toFixed(2)} mm in X and Y. Confirm the full path is clear and remain present.`)) return;
+            }
             if (action === 'start_alignment' && document.getElementById('full-auto').checked &&
                 !confirm('Full auto will move both toolheads and update offsets without approval for each move. Remain present and keep the path clear. Continue?')) return;
             if ((action === 'session_start' || action === 'session_end') &&
@@ -135,7 +149,7 @@
                     return_y: [0, -1, 'confirm_calibration_return'],
                 };
                 const response = action === 'start_calibration'
-                    ? await fetch(calibrateUrl, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})
+                    ? await fetch(calibrateUrl, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({jog_mm: calibrationJog})})
                     : action === 'start_alignment'
                     ? await fetch(startUrl, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'align', full_auto: document.getElementById('full-auto').checked})})
                     : jogs[action]
@@ -160,7 +174,7 @@
                 throw new Error('Calibration position context is unavailable; refresh status before jogging.');
             }
             const distance = Number(lastState.jog_mm);
-            if (!Number.isFinite(distance) || distance < 0.1 || distance > 1) {
+            if (!Number.isFinite(distance) || distance < 0.1 || distance > 2) {
                 throw new Error('Calibration jog distance is outside the guarded range.');
             }
             const script = [
@@ -322,6 +336,8 @@
                     document.getElementById('vaoc-session').textContent = 'VAOC session: unavailable. Check Klipper connection.';
                 }
                 lastState = state;
+                document.getElementById('calibration-settings').hidden = !canStart ||
+                    !['idle', 'aborted', 'error', 'completed', 'completed_calibration'].includes(state.state);
                 renderSessionButtons(pending ? [] : sessionButtons);
                 updateLiveCamera(state);
                 document.getElementById('status').textContent = `${state.state}: ${state.message}`;
