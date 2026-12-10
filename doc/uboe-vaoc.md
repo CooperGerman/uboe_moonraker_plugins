@@ -238,9 +238,9 @@ transform and return to the values in `moonraker.conf`. This does not change
 nozzle offsets or delete archived snapshots. Discard is unavailable while an
 alignment, calibration, or recovery operation is active.
 
-The review page refreshes its live preview about once per second using
-Mainsail's same-origin `/webcam/?action=snapshot` proxy. This preview is
-independent of the snapshots used for detection.
+The review page displays the native MJPEG feed through Mainsail's same-origin
+`/webcam/?action=stream` proxy. This preview is independent of the snapshots
+used for detection.
 When a stored transform is available, the canvas presents machine +X to the
 right and +Y upward. This transform is display-only; archived and detector
 snapshots remain in their original camera orientation. The camera cover may be
@@ -347,8 +347,9 @@ Full-auto skips intermediate correction approvals but retains motion limits,
 repeatability checks, abort/recovery, and final approval. Each detected frame
 must have an outer circle, adequate edge support, and two hole-fit diameter
 estimates within 20% of the configured nozzle size; mismatches or failed
-detections pause for intervention before a correction. Targeted-circle and
-saturated-color fallback images require individual operator approval in both
+detections pause for intervention before a correction. A size mismatch reports
+the tool, configured diameter, both estimates and the permitted range.
+Targeted-circle and saturated-color fallback images require individual operator approval in both
 modes; full-auto still enforces the hole and size checks, repeatability, and
 final approval. These fallbacks have not been validated for autonomous motion.
 

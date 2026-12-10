@@ -112,6 +112,14 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(invalid=invalid), self.assertRaises(module.DetectionError):
                 module.validate_full_auto_detection(invalid, 0.4)
 
+    def test_nozzle_size_mismatch_reports_expected_estimates_and_range(self):
+        result = {"outer": [480, 400, 200], "outer_method": "circle", "edge_support": 0.8,
+                  "nozzle_diameter_candidates_mm": [0.39, 0.60]}
+        with self.assertRaisesRegex(module.DetectionError,
+                                    r"configured 0\.4000 mm; estimates 0\.3900 and 0\.6000 mm; "
+                                    r"allowed 0\.3200-0\.4800 mm"):
+            module.validate_full_auto_detection(result, 0.4)
+
     def test_reviewable_fallback_still_requires_full_auto_geometry_and_hole_checks(self):
         result = {"outer": [480, 400, 200], "outer_method": "targeted_circle", "edge_support": 0.8,
                   "nozzle_diameter_candidates_mm": [0.39, 0.41]}
@@ -1012,7 +1020,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
         with patch.object(module, "AsyncHTTPClient", return_value=http), \
                 patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
-            with self.assertRaisesRegex(module.DetectionError, "differs"):
+            with self.assertRaisesRegex(module.DetectionError, r"T0:.*configured 0\.4000 mm; estimates 0\.6000 and 0\.6000 mm"):
                 await self.component.capture(0, options)
         self.assertEqual(self.component.status["images"], {"T0": "image"})
         self.assertFalse(any("CORRECT" in call.args[0] or "CENTER_REFERENCE" in call.args[0]

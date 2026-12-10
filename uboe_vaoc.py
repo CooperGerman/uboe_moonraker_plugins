@@ -65,7 +65,11 @@ def validate_full_auto_detection(result: dict[str, Any], expected_nozzle: float,
                        for value in candidates)):
         raise DetectionError("Full-auto requires two detected nozzle-size estimates")
     if any(abs(value - expected_nozzle) > 0.2 * expected_nozzle for value in candidates):
-        raise DetectionError("Detected nozzle size differs from the configured nozzle size")
+        raise DetectionError(
+            f"Detected nozzle size differs from the configured nozzle size "
+            f"(configured {expected_nozzle:.4f} mm; estimates {candidates[0]:.4f} and {candidates[1]:.4f} mm; "
+            f"allowed {expected_nozzle * 0.8:.4f}-{expected_nozzle * 1.2:.4f} mm)"
+        )
 
 
 def solve_pixel_to_xy(origin: list[float], x_sample: list[float], y_sample: list[float],
@@ -1008,9 +1012,9 @@ class UboeVaoc:
             if options["full_auto"]:
                 try:
                     validate_full_auto_detection(result, nozzle, allow_reviewable_fallback=True)
-                except DetectionError:
+                except DetectionError as exc:
                     self.status["images"] = {f"T{tool}": result.get("preview")}
-                    raise
+                    raise DetectionError(f"T{tool}: {exc}") from exc
             if (result["width"], result["height"]) != (options["image_width"], options["image_height"]):
                 raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
             current = await self.check_active(tool)

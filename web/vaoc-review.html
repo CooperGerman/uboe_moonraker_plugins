@@ -23,7 +23,12 @@
         .images figure { width: 100%; max-width: 360px; }
         .calibration-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 1rem; }
         .live-camera { margin: 0; width: 100%; }
-        .live-camera canvas { display: block; width: 100%; aspect-ratio: 1; background: #17191c; }
+        .live-frame { position: relative; width: 100%; aspect-ratio: 1; overflow: hidden; background: #17191c; }
+        .live-frame img { position: absolute; top: 0; left: 0; max-width: none; transform-origin: 0 0; }
+        .live-crosshair { position: absolute; inset: 0; pointer-events: none; }
+        .live-crosshair::before, .live-crosshair::after { content: ''; position: absolute; background: white; }
+        .live-crosshair::before { left: 50%; top: 0; bottom: 0; width: 1px; }
+        .live-crosshair::after { top: 50%; left: 0; right: 0; height: 1px; }
         .live-camera figcaption { margin-bottom: .5rem; }
         @media (max-width: 680px) { .workspace, .review-stage { grid-template-columns: minmax(0, 1fr); } .live-camera { max-width: 320px; } th { width: 6.5rem; } }
         img { display: block; width: 100%; }
@@ -37,7 +42,10 @@
     <main class="workspace">
     <figure id="live-camera" class="live-camera">
         <figcaption id="live-caption">Live nozzle camera</figcaption>
-        <canvas id="live-canvas" width="320" height="320" aria-label="Live nozzle camera, oriented to machine axes"></canvas>
+        <div id="live-frame" class="live-frame">
+            <img id="live-source" alt="Live nozzle camera" hidden>
+            <div id="live-crosshair" class="live-crosshair" aria-hidden="true" hidden></div>
+        </div>
         <p id="live-note">Connecting to camera...</p>
         <button id="live-retry" type="button" hidden>Retry camera</button>
     </figure>
@@ -85,7 +93,6 @@
     </div>
     </div>
     </main>
-    <img id="live-source" alt="" hidden>
     <script>
         const statusUrl = new URL('status', location.href);
         const actionUrl = new URL('action', location.href);
@@ -97,10 +104,9 @@
         const sessionActions = document.getElementById('session-actions');
         const error = document.getElementById('error');
         const liveSource = document.getElementById('live-source');
-        const liveCanvas = document.getElementById('live-canvas');
-        const liveContext = liveCanvas.getContext('2d');
+        const liveFrame = document.getElementById('live-frame');
+        const liveCrosshair = document.getElementById('live-crosshair');
         let liveActive = false;
-        let liveTimer = 0;
         let liveTimeout = 0;
         let lastState = null;
         let renderedButtonsKey = null;
@@ -205,55 +211,42 @@
             }
         }
 
-        function drawLiveFrame() {
-            if (!liveActive) return;
-            if (liveSource.naturalWidth && liveSource.naturalHeight) {
-                const size = liveCanvas.width;
-                const matrix = window.livePixelToXY;
-                const calibration = window.liveCalibration;
-                liveContext.setTransform(1, 0, 0, 1, 0, 0);
-                liveContext.fillStyle = '#17191c';
-                liveContext.fillRect(0, 0, size, size);
-                if (matrix && calibration) {
-                    const [a, b, c, d] = matrix;
-                    const centerX = liveSource.naturalWidth / 2;
-                    const centerY = liveSource.naturalHeight / 2;
-                    const scale = Math.min(70, (size - 48) / calibration.outer_diameter_mm);
-                    liveContext.setTransform(
-                        scale * a, -scale * c, scale * b, -scale * d,
-                        size / 2 - scale * (a * centerX + b * centerY),
-                        size / 2 + scale * (c * centerX + d * centerY),
-                    );
-                    liveContext.drawImage(liveSource, 0, 0);
-                    liveContext.setTransform(1, 0, 0, 1, 0, 0);
-                    liveContext.strokeStyle = '#fff';
-                    liveContext.lineWidth = 1;
-                    liveContext.beginPath();
-                    liveContext.moveTo(size / 2, 0);
-                    liveContext.lineTo(size / 2, size);
-                    liveContext.moveTo(0, size / 2);
-                    liveContext.lineTo(size, size / 2);
-                    liveContext.stroke();
-                    document.getElementById('live-note').textContent = '';
-                } else {
-                    const scale = Math.min(size / liveSource.naturalWidth, size / liveSource.naturalHeight);
-                    const width = liveSource.naturalWidth * scale;
-                    const height = liveSource.naturalHeight * scale;
-                    liveContext.drawImage(liveSource, (size - width) / 2, (size - height) / 2, width, height);
-                    document.getElementById('live-note').textContent = 'No stored camera transform; showing the raw camera orientation.';
-                }
+        function layoutLiveFrame() {
+            if (!liveSource.naturalWidth || !liveSource.naturalHeight) return;
+            const size = liveFrame.clientWidth;
+            const matrix = window.livePixelToXY;
+            const calibration = window.liveCalibration;
+            if (matrix && calibration) {
+                const [a, b, c, d] = matrix;
+                const centerX = liveSource.naturalWidth / 2;
+                const centerY = liveSource.naturalHeight / 2;
+                const scale = Math.min(70, (320 - 48) / calibration.outer_diameter_mm) * size / 320;
+                const x = size / 2 - scale * (a * centerX + b * centerY);
+                const y = size / 2 + scale * (c * centerX + d * centerY);
+                liveSource.style.width = `${liveSource.naturalWidth}px`;
+                liveSource.style.height = `${liveSource.naturalHeight}px`;
+                liveSource.style.transform = `matrix(${scale * a}, ${-scale * c}, ${scale * b}, ${-scale * d}, ${x}, ${y})`;
+                liveCrosshair.hidden = false;
+                document.getElementById('live-note').textContent = '';
+            } else {
+                const scale = Math.min(size / liveSource.naturalWidth, size / liveSource.naturalHeight);
+                const width = liveSource.naturalWidth * scale;
+                const height = liveSource.naturalHeight * scale;
+                liveSource.style.width = `${width}px`;
+                liveSource.style.height = `${height}px`;
+                liveSource.style.transform = `translate(${(size - width) / 2}px, ${(size - height) / 2}px)`;
+                liveCrosshair.hidden = true;
+                document.getElementById('live-note').textContent = 'No stored camera transform; showing the raw camera orientation.';
             }
         }
 
-        function requestLiveFrame() {
-            if (!liveActive) return;
-            clearTimeout(liveTimer);
+        function startLiveStream() {
             clearTimeout(liveTimeout);
             liveTimeout = setTimeout(() => {
                 liveSource.removeAttribute('src');
                 showLiveError();
-            }, 5000);
-            liveSource.src = `/webcam/?action=snapshot&time=${Date.now()}`;
+            }, 10000);
+            liveSource.src = `/webcam/?action=stream&time=${Date.now()}`;
         }
 
         function updateLiveCamera(state) {
@@ -262,34 +255,34 @@
             document.getElementById('live-caption').textContent = window.livePixelToXY
                 ? 'Live nozzle camera, machine +X right / +Y up'
                 : 'Live nozzle camera, raw orientation until calibration is measured';
+            layoutLiveFrame();
             if (!liveActive) {
                 liveSource.crossOrigin = 'anonymous';
                 liveActive = true;
-                requestLiveFrame();
+                startLiveStream();
             }
         }
 
         function showLiveError() {
-            clearTimeout(liveTimer);
             clearTimeout(liveTimeout);
-            liveContext.setTransform(1, 0, 0, 1, 0, 0);
-            liveContext.fillStyle = '#17191c';
-            liveContext.fillRect(0, 0, liveCanvas.width, liveCanvas.height);
-            document.getElementById('live-note').textContent = 'Live camera unavailable. Check the Mainsail webcam snapshot.';
+            liveSource.hidden = true;
+            liveCrosshair.hidden = true;
+            document.getElementById('live-note').textContent = 'Live camera unavailable. Check the Mainsail webcam stream.';
             document.getElementById('live-retry').hidden = false;
         }
         liveSource.addEventListener('error', showLiveError);
         liveSource.addEventListener('load', () => {
             clearTimeout(liveTimeout);
             document.getElementById('live-retry').hidden = true;
-            drawLiveFrame();
-            liveTimer = setTimeout(requestLiveFrame, 1000);
+            liveSource.hidden = false;
+            layoutLiveFrame();
         });
         document.getElementById('live-retry').addEventListener('click', () => {
             document.getElementById('live-note').textContent = 'Connecting to camera...';
             document.getElementById('live-retry').hidden = true;
-            requestLiveFrame();
+            startLiveStream();
         });
+        new ResizeObserver(layoutLiveFrame).observe(liveFrame);
 
         async function update() {
             try {
