@@ -5,8 +5,25 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Uboe automatic VAOC review</title>
     <style>
-        body { margin: 2rem auto; max-width: 1200px; padding: 0 1rem; font: 16px system-ui, sans-serif; background: #17191c; color: #eee; }
+        [hidden] { display: none !important; }
+        body { margin: 1.25rem auto; max-width: 1200px; padding: 0 1rem; font: 14px system-ui, sans-serif; background: #17191c; color: #eee; }
+        h1 { font-size: 1.35rem; margin: 0 0 .75rem; }
+        h2 { font-size: 1rem; margin: 1.25rem 0 .5rem; }
+        table { border-collapse: collapse; width: 100%; }
+        th, td { padding: .4rem .5rem; text-align: left; vertical-align: top; border-bottom: 1px solid #444; }
+        th { width: 10rem; color: #b7c3c6; font-weight: 500; }
+        details { border-top: 1px solid #444; padding: .65rem 0; }
+        summary { cursor: pointer; font-weight: 600; }
+        #session-actions { margin: .5rem 0 1rem; }
         .images { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; }
+        .calibration-images { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 1rem; }
+        .calibration-stage { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 320px); gap: 1rem; align-items: start; }
+        .calibration-copy { min-width: 0; }
+        .live-camera { margin: 0; width: 100%; }
+        .live-camera canvas { display: block; width: 100%; aspect-ratio: 1; background: #17191c; }
+        .live-camera figcaption { margin-bottom: .5rem; }
+        #live-note { max-width: 320px; }
+        @media (max-width: 680px) { .calibration-stage { grid-template-columns: minmax(0, 1fr); } .live-camera { max-width: 320px; } }
         img { display: block; width: 100%; }
         figure { margin: 0; }
         button { padding: .6rem 1rem; margin: .5rem .5rem .5rem 0; cursor: pointer; }
@@ -16,34 +33,101 @@
 </head>
 <body>
     <h1>Uboe automatic VAOC</h1>
-    <p id="status">Connecting to Moonraker...</p>
-    <p id="measurement"></p>
-    <p id="correction"></p>
-    <p id="completion"></p>
-    <p id="archive"></p>
-    <p id="instructions">The crosshair marks the T0 reference in both images. Check that the green circles identify the nozzle holes before approving.</p>
+    <table aria-label="VAOC status">
+        <tbody>
+            <tr><th scope="row">Automation</th><td id="status">Connecting to Moonraker...</td></tr>
+            <tr><th scope="row">VAOC session</th><td id="vaoc-session">Checking VAOC session...</td></tr>
+            <tr><th scope="row">Measurement</th><td id="measurement"></td></tr>
+            <tr><th scope="row">Camera center</th><td id="center-errors"></td></tr>
+            <tr><th scope="row">Correction</th><td id="correction"></td></tr>
+            <tr><th scope="row">Calibration mode</th><td id="motion-mode"></td></tr>
+            <tr><th scope="row">Result</th><td id="completion"></td></tr>
+            <tr><th scope="row">Snapshot archive</th><td id="archive"></td></tr>
+        </tbody>
+    </table>
+    <div id="session-actions"></div>
+    <label><input id="full-auto" type="checkbox"> Full auto (experimental; no per-move approval)</label>
+    <div id="actions"></div>
     <p id="error" role="alert"></p>
+    <div id="calibration-stage" class="calibration-stage" hidden>
+        <div class="calibration-copy">
+            <p id="instructions">The crosshair marks the T0 reference in both images. Check that the detected hole is correct.</p>
+        </div>
+        <figure id="live-camera" class="live-camera">
+            <figcaption id="live-caption">Live nozzle camera</figcaption>
+            <canvas id="live-canvas" width="320" height="320" aria-label="Live nozzle camera, oriented to machine axes"></canvas>
+            <p id="live-note"></p>
+        </figure>
+    </div>
+    <img id="live-source" alt="" hidden>
+    <details id="alignment-section" open hidden>
+    <summary>Nozzle alignment</summary>
     <div class="images">
         <figure id="figure-T0" hidden><figcaption>T0</figcaption><img id="image-T0" alt="Annotated T0 nozzle"></figure>
         <figure id="figure-T1" hidden><figcaption>T1</figcaption><img id="image-T1" alt="Annotated T1 nozzle"></figure>
     </div>
-    <div id="actions"></div>
+    </details>
+    <details id="calibration-section" open hidden>
+    <summary>Camera calibration</summary>
+    <div id="calibration-images" class="calibration-images" hidden>
+        <figure><figcaption>Origin</figcaption><img id="image-origin" alt="Calibration origin nozzle"></figure>
+        <figure><figcaption>Positive X</figcaption><img id="image-calibration-x" alt="Nozzle after positive X jog"></figure>
+        <figure><figcaption>Positive Y</figcaption><img id="image-calibration-y" alt="Nozzle after positive Y jog"></figure>
+    </div>
+    </details>
     <script>
         const statusUrl = new URL('status', location.href);
         const actionUrl = new URL('action', location.href);
+        const calibrateUrl = new URL('calibrate', location.href);
+        const startUrl = new URL('start', location.href);
+        const gcodeUrl = new URL('/printer/gcode/script', location.href);
+        const printerStatusUrl = new URL('/printer/objects/query?gcode_macro%20_VAOC&toolhead&print_stats', location.href);
         const actions = document.getElementById('actions');
+        const sessionActions = document.getElementById('session-actions');
         const error = document.getElementById('error');
+        const liveSource = document.getElementById('live-source');
+        const liveCanvas = document.getElementById('live-canvas');
+        const liveContext = liveCanvas.getContext('2d');
+        let liveActive = false;
+        let liveFrame = 0;
+        let lastLiveDraw = 0;
+        let lastState = null;
+        let renderedButtonsKey = null;
+        let renderedSessionKey = null;
         let pending = false;
 
         async function sendAction(action) {
+            if (action === 'start_alignment' && document.getElementById('full-auto').checked &&
+                !confirm('Full auto will move both toolheads and update offsets without approval for each move. Remain present and keep the path clear. Continue?')) return;
+            if ((action === 'session_start' || action === 'session_end') &&
+                !confirm(action === 'session_start'
+                    ? 'Start VAOC? This may home and move the printer. Clear the motion path and supervise.'
+                    : 'Quit VAOC? This moves the toolheads and may close the camera cover. Clear the motion path and supervise.')) return;
+            if (action === 'discard_calibration' &&
+                !confirm('Discard the saved camera calibration? This does not change nozzle offsets or archived snapshots.')) {
+                return;
+            }
             pending = true;
             renderButtons([]);
+            renderSessionButtons([]);
             try {
-                const response = await fetch(actionUrl, {
-                    method: 'POST',
-                    headers: {'Content-Type': 'application/json'},
-                    body: JSON.stringify({action}),
-                });
+                const jogs = {
+                    jog_x: [1, 0, 'capture_calibration'],
+                    return_x: [-1, 0, 'confirm_calibration_return'],
+                    jog_y: [0, 1, 'capture_calibration'],
+                    return_y: [0, -1, 'confirm_calibration_return'],
+                };
+                const response = action === 'start_calibration'
+                    ? await fetch(calibrateUrl, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: '{}'})
+                    : action === 'start_alignment'
+                    ? await fetch(startUrl, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({mode: 'align', full_auto: document.getElementById('full-auto').checked})})
+                    : jogs[action]
+                    ? await sendCalibrationJog(jogs[action])
+                    : await fetch(actionUrl, {
+                        method: 'POST',
+                        headers: {'Content-Type': 'application/json'},
+                        body: JSON.stringify({action}),
+                    });
                 if (!response.ok) throw new Error(await response.text());
                 error.textContent = '';
             } catch (err) {
@@ -54,7 +138,38 @@
             }
         }
 
+        async function sendCalibrationJog([directionX, directionY, nextAction]) {
+            if (!lastState || !lastState.expected_position || !lastState.control_point || !lastState.saved_offsets) {
+                throw new Error('Calibration position context is unavailable; refresh status before jogging.');
+            }
+            const distance = Number(lastState.jog_mm);
+            if (!Number.isFinite(distance) || distance < 0.1 || distance > 1) {
+                throw new Error('Calibration jog distance is outside the guarded range.');
+            }
+            const script = [
+                'UBOE_AUTO_VAOC_CALIBRATION_JOG',
+                `X=${(directionX * distance).toFixed(6)}`,
+                `Y=${(directionY * distance).toFixed(6)}`,
+                `EXPECTED_X=${Number(lastState.expected_position[0]).toFixed(9)}`,
+                `EXPECTED_Y=${Number(lastState.expected_position[1]).toFixed(9)}`,
+                `CONTROL_X=${Number(lastState.control_point[0]).toFixed(9)}`,
+                `CONTROL_Y=${Number(lastState.control_point[1]).toFixed(9)}`,
+                `CONTROL_Z=${Number(lastState.control_point[2]).toFixed(9)}`,
+                `OFFSET_X=${Number(lastState.saved_offsets[0]).toFixed(9)}`,
+                `OFFSET_Y=${Number(lastState.saved_offsets[1]).toFixed(9)}`,
+                `NEXT_ACTION=${nextAction}`,
+            ].join(' ');
+            return fetch(gcodeUrl, {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json'},
+                body: JSON.stringify({script}),
+            });
+        }
+
         function renderButtons(items) {
+            const key = JSON.stringify([items, pending]);
+            if (key === renderedButtonsKey) return;
+            renderedButtonsKey = key;
             actions.replaceChildren();
             for (const [label, action] of items) {
                 const button = document.createElement('button');
@@ -65,19 +180,161 @@
             }
         }
 
+        function renderSessionButtons(items) {
+            const key = JSON.stringify([items, pending]);
+            if (key === renderedSessionKey) return;
+            renderedSessionKey = key;
+            sessionActions.replaceChildren();
+            for (const [label, action] of items) {
+                const button = document.createElement('button');
+                button.textContent = label;
+                button.disabled = pending;
+                button.addEventListener('click', () => sendAction(action));
+                sessionActions.appendChild(button);
+            }
+        }
+
+        function drawLiveFrame(timestamp) {
+            if (!liveActive) return;
+            if (timestamp - lastLiveDraw >= 100 && liveSource.complete && liveSource.naturalWidth) {
+                const size = liveCanvas.width;
+                const matrix = window.livePixelToXY;
+                const calibration = window.liveCalibration;
+                liveContext.setTransform(1, 0, 0, 1, 0, 0);
+                liveContext.fillStyle = '#17191c';
+                liveContext.fillRect(0, 0, size, size);
+                if (matrix && calibration) {
+                    const [a, b, c, d] = matrix;
+                    const centerX = liveSource.naturalWidth / 2;
+                    const centerY = liveSource.naturalHeight / 2;
+                    const scale = Math.min(70, (size - 48) / calibration.outer_diameter_mm);
+                    liveContext.setTransform(
+                        scale * a, -scale * c, scale * b, -scale * d,
+                        size / 2 - scale * (a * centerX + b * centerY),
+                        size / 2 + scale * (c * centerX + d * centerY),
+                    );
+                    liveContext.drawImage(liveSource, 0, 0);
+                    liveContext.setTransform(1, 0, 0, 1, 0, 0);
+                    liveContext.strokeStyle = '#fff';
+                    liveContext.lineWidth = 1;
+                    liveContext.beginPath();
+                    liveContext.moveTo(size / 2, 0);
+                    liveContext.lineTo(size / 2, size);
+                    liveContext.moveTo(0, size / 2);
+                    liveContext.lineTo(size, size / 2);
+                    liveContext.stroke();
+                    document.getElementById('live-note').textContent = '';
+                } else {
+                    const scale = Math.min(size / liveSource.naturalWidth, size / liveSource.naturalHeight);
+                    const width = liveSource.naturalWidth * scale;
+                    const height = liveSource.naturalHeight * scale;
+                    liveContext.drawImage(liveSource, (size - width) / 2, (size - height) / 2, width, height);
+                    document.getElementById('live-note').textContent = 'No stored camera transform; showing the raw camera orientation.';
+                }
+                lastLiveDraw = timestamp;
+            }
+            liveFrame = requestAnimationFrame(drawLiveFrame);
+        }
+
+        function updateLiveCamera(state) {
+            const liveStates = new Set([
+                'awaiting_calibration_reference', 'awaiting_calibration_x',
+                'awaiting_calibration_return_x', 'awaiting_calibration_y',
+                'awaiting_calibration_return_y', 'awaiting_calibration_confirmation',
+                'running', 'awaiting_reference_center', 'awaiting_detection_confirmation', 'awaiting_confirmation',
+            ]);
+            const shouldShow = liveStates.has(state.state);
+            document.getElementById('calibration-stage').hidden = !shouldShow;
+            if (!shouldShow) {
+                liveActive = false;
+                cancelAnimationFrame(liveFrame);
+                liveSource.removeAttribute('src');
+                return;
+            }
+            window.liveCalibration = state.calibration || state.stored_calibration || null;
+            window.livePixelToXY = window.liveCalibration && window.liveCalibration.pixel_to_xy;
+            document.getElementById('live-caption').textContent = window.livePixelToXY
+                ? 'Live nozzle camera, machine +X right / +Y up'
+                : 'Live nozzle camera, raw orientation until calibration is measured';
+            if (!liveSource.getAttribute('src')) {
+                liveSource.crossOrigin = 'anonymous';
+                liveSource.src = '/webcam/?action=stream';
+            }
+            if (!liveActive) {
+                liveActive = true;
+                lastLiveDraw = 0;
+                liveFrame = requestAnimationFrame(drawLiveFrame);
+            }
+        }
+
         async function update() {
             try {
                 const response = await fetch(statusUrl, {cache: 'no-store'});
                 if (!response.ok) throw new Error(`HTTP ${response.status}`);
                 const state = (await response.json()).result;
+                let canStart = false;
+                let sessionButtons = [];
+                try {
+                    const printerResponse = await fetch(printerStatusUrl, {cache: 'no-store'});
+                    if (!printerResponse.ok) throw new Error(`HTTP ${printerResponse.status}`);
+                    const printer = (await printerResponse.json()).result.status;
+                    const vaoc = printer['gcode_macro _VAOC'];
+                    if (typeof vaoc?.is_started !== 'boolean') throw new Error('VAOC state unavailable');
+                    canStart = vaoc.is_started && printer.toolhead?.homed_axes?.includes('xyz') &&
+                        typeof printer.print_stats?.state === 'string' &&
+                        !['printing', 'paused'].includes(printer.print_stats?.state);
+                    const printerIdle = typeof printer.print_stats?.state === 'string' &&
+                        !['printing', 'paused'].includes(printer.print_stats.state);
+                    const automationIdle = ['idle', 'aborted', 'error', 'completed', 'completed_calibration'].includes(state.state);
+                    if (printerIdle && automationIdle && (!vaoc.is_started || canStart)) {
+                        sessionButtons = vaoc.is_started ? [['Quit VAOC', 'session_end']] : [['Start VAOC', 'session_start']];
+                    }
+                    document.getElementById('vaoc-session').textContent = vaoc.is_started
+                        ? `VAOC session: open${canStart ? '' : ' (printer is not ready)'}.`
+                        : 'VAOC session: closed. Start normal VAOC before calibration.';
+                } catch (printerError) {
+                    document.getElementById('vaoc-session').textContent = 'VAOC session: unavailable. Check Klipper connection.';
+                }
+                lastState = state;
+                renderSessionButtons(pending ? [] : sessionButtons);
+                updateLiveCamera(state);
                 document.getElementById('status').textContent = `${state.state}: ${state.message}`;
+                const jogMode = [];
+                if (typeof state.automatic_jogs === 'boolean') {
+                    jogMode.push(`This calibration used ${state.automatic_jogs ? 'automatic' : 'manual'} jogs.`);
+                }
+                if (typeof state.allow_unverified_motion_default === 'boolean') {
+                    jogMode.push(`Configured default: ${state.allow_unverified_motion_default ? 'automatic' : 'manual'} jogs.`);
+                }
+                if (typeof state.full_auto === 'boolean') {
+                    jogMode.push(`Alignment: ${state.full_auto ? 'full auto' : 'operator reviewed'}.`);
+                }
+                document.getElementById('motion-mode').textContent = jogMode.join(' ');
                 document.getElementById('measurement').textContent = state.residual_mm == null ? '' :
                     `Residual ${state.residual_mm.toFixed(4)} mm; iteration ${state.iteration}; stable ${state.stable_iterations}.`;
+                document.getElementById('center-errors').textContent = state.camera_center_errors_mm ?
+                    `T0 ${state.camera_center_errors_mm[0].toFixed(4)} mm; T1 ${state.camera_center_errors_mm[1].toFixed(4)} mm.` : '';
+                const calibration = state.calibration || state.stored_calibration;
                 document.getElementById('correction').textContent =
-                    state.state === 'awaiting_detection_confirmation' && state.correction_xy ?
-                    `Proposed correction: X ${state.correction_xy[0].toFixed(4)} mm, Y ${state.correction_xy[1].toFixed(4)} mm.` : '';
+                    ['running', 'awaiting_reference_center', 'awaiting_detection_confirmation'].includes(state.state) && state.correction_xy ?
+                    `Proposed correction: X ${state.correction_xy[0].toFixed(4)} mm, Y ${state.correction_xy[1].toFixed(4)} mm.` :
+                    calibration ? `Calibration pixel_to_xy: ${calibration.pixel_to_xy.map(v => v.toFixed(6)).join(', ')}; pixels_per_mm: ${calibration.pixels_per_mm.toFixed(3)}.` : '';
                 document.getElementById('completion').textContent = state.state === 'completed' ?
-                    `Alignment accepted and offsets saved.${state.mode === 'align' ? ' VAOC was left open; end it using your normal VAOC controls when safe.' : ''}` : '';
+                    `Alignment accepted and offsets saved.${state.mode === 'align' ? ' VAOC was left open; end it using your normal VAOC controls when safe.' : ''}` :
+                    state.state === 'completed_calibration' ? 'Calibration accepted and saved for this printer.' : '';
+                const instructions = {
+                    awaiting_calibration_reference: 'Confirm T0 is at the camera origin and the detected hole is correct, then capture the reference.',
+                    awaiting_calibration_x: 'Use the guarded Jog X button to move T0 in positive machine X and capture the sample.',
+                    awaiting_calibration_return_x: 'Use the guarded return button to move T0 back to the origin.',
+                    awaiting_calibration_y: 'From the origin, use the guarded Jog Y button to capture the positive machine Y sample.',
+                    awaiting_calibration_return_y: 'Use the guarded return button to move T0 back to the origin.',
+                    awaiting_calibration_confirmation: 'Inspect the origin, X and Y captures and the calculated values before accepting.',
+                    running: 'Measuring nozzle positions.',
+                    awaiting_reference_center: 'Review T0 and the camera-centering move.',
+                    awaiting_detection_confirmation: 'Review the detected holes and proposed correction.',
+                    awaiting_confirmation: 'Review both nozzle images before accepting.',
+                };
+                if (instructions[state.state]) document.getElementById('instructions').textContent = instructions[state.state];
                 const archive = state.snapshot_archive;
                 document.getElementById('archive').textContent = archive ?
                     `Snapshot archive: ${archive.backend === 'local' ? 'local only.' : `Nextcloud, ${archive.pending} pending uploads.`}${archive.error ? ` ${archive.error}` : ''}${archive.incomplete ? ` ${archive.incomplete} incomplete local records require inspection.` : ''}` : '';
@@ -86,14 +343,42 @@
                     document.getElementById(`figure-${tool}`).hidden = !value;
                     if (value) document.getElementById(`image-${tool}`).src = `data:image/jpeg;base64,${value}`;
                 }
+                document.getElementById('alignment-section').hidden = !(state.images && (state.images.T0 || state.images.T1));
+                const calibrationImages = state.calibration_images;
+                document.getElementById('calibration-section').hidden = !calibrationImages;
+                document.getElementById('calibration-images').hidden = !calibrationImages;
+                if (calibrationImages) {
+                    for (const [key, element] of [['origin', 'image-origin'], ['x', 'image-calibration-x'], ['y', 'image-calibration-y']]) {
+                        const value = calibrationImages[key];
+                        document.getElementById(element).src = value ? `data:image/jpeg;base64,${value}` : '';
+                    }
+                }
                 const options = {
                     starting: [['Abort and restore', 'abort']],
                     running: [['Abort and restore', 'abort']],
                     intervention: [['Retry', 'retry'], ['Abort and restore', 'abort']],
+                    awaiting_reference_center: [['Approve T0 centering', 'approve'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
                     awaiting_detection_confirmation: [['Approve correction', 'approve'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
                     awaiting_confirmation: [['Accept alignment', 'accept'], ['Retry', 'retry'], ['Abort and restore', 'abort']],
-                    recovery: [['Restore offsets', 'abort']],
+                    awaiting_calibration_reference: [['Capture origin', 'capture_calibration'], ['Abort calibration', 'abort_calibration']],
+                    awaiting_calibration_x: [['Jog +X and capture', 'jog_x'], ['Abort calibration', 'abort_calibration']],
+                    awaiting_calibration_return_x: [['Return X to origin', 'return_x'], ['Abort calibration', 'abort_calibration']],
+                    awaiting_calibration_y: [['Jog +Y and capture', 'jog_y'], ['Abort calibration', 'abort_calibration']],
+                    awaiting_calibration_return_y: [['Return Y to origin', 'return_y'], ['Abort calibration', 'abort_calibration']],
+                    awaiting_calibration_confirmation: [['Accept calibration', 'accept_calibration'], ['Retry', 'retry_calibration'], ['Abort calibration', 'abort_calibration']],
+                    idle: canStart ? [['Start assisted calibration', 'start_calibration']] : [],
+                    aborted: canStart ? [['Start assisted calibration', 'start_calibration']] : [],
+                    error: canStart ? [['Start assisted calibration', 'start_calibration']] : [],
+                    completed_calibration: [...(canStart ? [['Run alignment', 'start_alignment']] : []), ['Discard calibration', 'discard_calibration']],
+                    recovery: [['Restore saved values', 'abort']],
                 };
+                if (state.stored_calibration) {
+                    const calibratedActions = [...(canStart ? [['Run alignment', 'start_alignment'], ['Recalibrate camera', 'start_calibration']] : []), ['Discard calibration', 'discard_calibration']];
+                    options.idle = calibratedActions;
+                    options.aborted = calibratedActions;
+                    options.error = calibratedActions;
+                    options.completed = calibratedActions;
+                }
                 renderButtons(options[state.state] || []);
             } catch (err) {
                 error.textContent = `Status unavailable: ${err.message}`;

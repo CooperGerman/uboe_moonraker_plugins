@@ -81,6 +81,72 @@ class FakeConfig:
 
 
 class SettingsTests(unittest.TestCase):
+    def test_camera_center_correction_maps_and_limits_machine_motion(self):
+        options = module.parse_settings(DEFAULTS, {})
+        self.assertEqual(module.camera_center_correction([490, 400], options), (-0.1, 0.0))
+        options["pixel_to_xy"] = [0, -0.01, 0.01, 0]
+        x, y = module.camera_center_correction([480, 500], options)
+        self.assertAlmostEqual(x, 0.5)
+        self.assertAlmostEqual(y, 0)
+        with self.assertRaisesRegex(module.AlignmentError, "total motion limit"):
+            module.camera_center_correction([480, 700], options)
+
+    def test_full_auto_requires_explicit_motion_permission(self):
+        with self.assertRaisesRegex(module.AlignmentError, "requires allow_unverified_motion"):
+            module.parse_settings(DEFAULTS, {"full_auto": True})
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        self.assertTrue(options["full_auto"])
+
+    def test_full_auto_rejects_mismatched_or_unverified_hole_size(self):
+        result = {"outer": [480, 400, 200], "edge_support": 0.8,
+                  "nozzle_diameter_candidates_mm": [0.39, 0.41]}
+        module.validate_full_auto_detection(result, 0.4)
+        for invalid in (
+                {**result, "nozzle_diameter_candidates_mm": [0.4, 0.6]},
+                {**result, "edge_support": 0.3},
+                {**result, "outer": None},
+                {**result, "nozzle_diameter_candidates_mm": [0.4]},
+        ):
+            with self.subTest(invalid=invalid), self.assertRaises(module.DetectionError):
+                module.validate_full_auto_detection(invalid, 0.4)
+
+    def test_jog_macro_runs_guard_before_followup_macro(self):
+        from jinja2 import Environment
+
+        config = (ROOT / "config" / "uboe_vaoc.cfg").read_text()
+        heading = "[gcode_macro UBOE_AUTO_VAOC_CALIBRATION_JOG]"
+        self.assertEqual(config.count(heading), 1)
+        section = config.split(heading, 1)[1].split("\n[gcode_macro ", 1)[0]
+        template = section.split("gcode:", 1)[1]
+        environment = Environment('{%', '%}', '{', '}')
+        params = dict(X=0.5, Y=0, EXPECTED_X=10, EXPECTED_Y=20,
+                      CONTROL_X=10, CONTROL_Y=20, CONTROL_Z=30, OFFSET_X=1, OFFSET_Y=2)
+        for action, followup in (("capture_calibration", "UBOE_AUTO_VAOC_CALIBRATION_CAPTURE"),
+                                 ("confirm_calibration_return", "UBOE_AUTO_VAOC_CALIBRATION_RETURN")):
+            calls = []
+            rendered = environment.from_string(template).render(
+                params={**params, "NEXT_ACTION": action},
+                action_call_remote_method=lambda *args, **kwargs: calls.append((args, kwargs)),
+            )
+            commands = [line.strip().split()[0] for line in rendered.splitlines() if line.strip()]
+            self.assertEqual(commands, ["_UBOE_VAOC_GUARDED_CALIBRATION_JOG", followup])
+            self.assertEqual(calls, [])
+
+    def test_solve_pixel_to_xy_calculates_inverse_pixel_columns(self):
+        matrix = module.solve_pixel_to_xy(
+            [100, 200], [120, 200], [100, 220], [10, 20], [10.5, 20], [10, 20.5]
+        )
+        self.assertAlmostEqual(matrix[0], 0.025)
+        self.assertAlmostEqual(matrix[1], 0)
+        self.assertAlmostEqual(matrix[2], 0)
+        self.assertAlmostEqual(matrix[3], 0.025)
+
+    def test_solve_pixel_to_xy_rejects_singular_samples(self):
+        with self.assertRaisesRegex(module.AlignmentError, "nearly parallel"):
+            module.solve_pixel_to_xy(
+                [100, 200], [100, 200], [100, 200], [10, 20], [10.5, 20], [10, 20.5]
+            )
+
     def test_snapshot_archive_defaults_to_local(self):
         component = module.UboeVaoc(FakeConfig("/printer_data"))
         self.assertEqual(component.archive.backend, "local")
@@ -322,14 +388,20 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.klippy.run_gcode = AsyncMock()
         self.component.database = Mock()
         self.component.database.insert_item = AsyncMock()
+        self.component.database.update_item = AsyncMock()
         self.component.database.delete_item = AsyncMock()
         self.component.status = {"state": "starting"}
         self.component.review_url = "/server/uboe_vaoc/review"
         self.component.snapshot_url = "http://127.0.0.1/snapshot"
         self.component.archive = None
         self.component.original = None
+        self.component.task = None
+        self.component.session_in_progress = False
         self.component.decision = asyncio.Queue(maxsize=1)
         self.component.action_pending = False
+        self.component.defaults = DEFAULTS.copy()
+        self.component.config_defaults = DEFAULTS.copy()
+        self.component.calibration = None
         self.component.query = AsyncMock(return_value=printer_state())
         self.component.check_active = AsyncMock(side_effect=lambda tool: printer_state(tool))
         self.component.vision = AsyncMock(return_value={"preview": "image"})
@@ -340,6 +412,131 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
                 return
             await asyncio.sleep(0.001)
         self.fail(f"Expected {state}, got {self.component.status}")
+
+    async def test_calibration_endpoint_extracts_jog_mm_from_arguments(self):
+        self.component.start_calibration = Mock()
+        request = Mock()
+        request.get_args.return_value = {"jog_mm": "0.5"}
+        await self.component.api_calibrate(request)
+        self.component.start_calibration.assert_called_once_with("0.5", None)
+
+    async def test_end_session_calls_guarded_macro_when_idle_and_homed(self):
+        await self.component.action("session_end")
+        self.component.klippy.run_gcode.assert_awaited_once_with("_UBOE_VAOC_SESSION_END\nM400")
+        self.assertFalse(self.component.session_in_progress)
+
+    async def test_start_session_calls_guarded_macro_only_when_closed(self):
+        state = printer_state()
+        state["gcode_macro _VAOC"]["is_started"] = False
+        self.component.query = AsyncMock(return_value=state)
+        await self.component.action("session_start")
+        self.component.klippy.run_gcode.assert_awaited_once_with("_UBOE_VAOC_SESSION_START\nM400")
+        self.component.klippy.run_gcode.reset_mock()
+        state["gcode_macro _VAOC"]["is_started"] = True
+        with self.assertRaisesRegex(RuntimeError, "state changed"):
+            await self.component.action("session_start")
+        self.component.klippy.run_gcode.assert_not_awaited()
+
+    async def test_end_session_rejects_unhomed_printer(self):
+        state = printer_state()
+        state["toolhead"]["homed_axes"] = ""
+        self.component.query = AsyncMock(return_value=state)
+        with self.assertRaisesRegex(RuntimeError, "not homed"):
+            await self.component.action("session_end")
+        self.component.klippy.run_gcode.assert_not_awaited()
+
+    async def test_session_controls_reject_printing_and_pending_recovery(self):
+        state = printer_state()
+        state["print_stats"]["state"] = "printing"
+        self.component.query = AsyncMock(return_value=state)
+        with self.assertRaisesRegex(RuntimeError, "during a print"):
+            await self.component.action("session_end")
+        self.component.original = {"x": 1, "y": 2}
+        with self.assertRaisesRegex(RuntimeError, "recovery"):
+            await self.component.action("session_end")
+        self.component.klippy.run_gcode.assert_not_awaited()
+
+    async def test_discard_calibration_restores_configured_defaults_without_motion(self):
+        self.component.calibration = {
+            "pixel_to_xy": [0.01, 0, 0, 0.01],
+            "pixels_per_mm": 100,
+            "outer_diameter_mm": 12.5,
+            "image_width": 3840,
+            "image_height": 3104,
+        }
+        self.component.defaults.update({
+            "pixel_to_xy": self.component.calibration["pixel_to_xy"],
+            "pixels_per_mm": 100,
+            "image_width": 3840,
+            "image_height": 3104,
+        })
+        self.component.status = {"state": "completed_calibration", "message": "saved"}
+        await self.component.action("discard_calibration")
+        self.component.database.delete_item.assert_awaited_once_with("uboe_vaoc", "calibration")
+        self.assertIsNone(self.component.calibration)
+        self.assertEqual(self.component.defaults, self.component.config_defaults)
+        self.assertEqual(self.component.status["state"], "idle")
+        self.assertEqual(self.component.klippy.run_gcode.await_count, 0)
+
+    async def test_calibration_jog_is_bound_to_current_position_and_control_point(self):
+        await self.component.run_calibration_jog(0.5, 0)
+        command = self.component.klippy.run_gcode.await_args.args[0]
+        self.assertIn("EXPECTED_X=10.000000000", command)
+        self.assertIn("EXPECTED_Y=20.000000000", command)
+        self.assertIn("CONTROL_Z=30.000000000", command)
+
+    async def test_manual_prompt_offers_guarded_jog_and_capture_button(self):
+        self.component.status = {
+            "state": "awaiting_calibration_x",
+            "message": "Jog X",
+            "expected_position": [10, 20, 30],
+            "control_point": [10, 20, 30],
+            "saved_offsets": [1, 2],
+            "jog_mm": 0.5,
+        }
+        self.component.server.send_event = Mock()
+        self.component.show_prompt()
+        prompt = "\n".join(call.args[1] for call in self.component.server.send_event.call_args_list)
+        self.assertIn("Jog X +0.500 mm and capture", prompt)
+        self.assertIn("UBOE_AUTO_VAOC_CALIBRATION_JOG X=0.500000 Y=0.000000", prompt)
+        self.assertIn("OFFSET_X=1.000000000 OFFSET_Y=2.000000000", prompt)
+
+    async def test_manual_calibration_requires_returns_and_saves_reviewed_result(self):
+        self.component.capture_calibration_snapshot = AsyncMock(side_effect=[
+            {"center": [500, 400], "machine_xy": [10, 20], "machine_position": [10, 20, 30],
+             "control_point": [10, 20, 30], "saved_offsets": [1, 2], "source_image": "a",
+             "nozzle_diameter_mm": 0.4, "preview": "origin", "width": 960, "height": 800},
+            {"center": [520, 400], "machine_xy": [10.5, 20], "machine_position": [10.5, 20, 30],
+             "control_point": [10, 20, 30], "saved_offsets": [1, 2], "source_image": "b",
+             "nozzle_diameter_mm": 0.4, "preview": "x", "width": 960, "height": 800},
+            {"center": [500, 420], "machine_xy": [10, 20.5], "machine_position": [10, 20.5, 30],
+             "control_point": [10, 20, 30], "saved_offsets": [1, 2], "source_image": "c",
+             "nozzle_diameter_mm": 0.4, "preview": "y", "width": 960, "height": 800},
+        ])
+        task = asyncio.create_task(self.component.run_calibration(0.5, False))
+        await self.wait_for("awaiting_calibration_reference")
+        await self.component.action("capture_calibration")
+        await self.wait_for("awaiting_calibration_x")
+        await self.component.action("capture_calibration")
+        await self.wait_for("awaiting_calibration_return_x")
+        await self.component.action("confirm_calibration_return")
+        await self.wait_for("awaiting_calibration_y")
+        await self.component.action("capture_calibration")
+        await self.wait_for("awaiting_calibration_return_y")
+        await self.component.action("confirm_calibration_return")
+        await self.wait_for("awaiting_calibration_confirmation")
+        self.assertEqual(self.component.status["calibration"]["pixel_to_xy"], [0.025, 0.0, 0.0, 0.025])
+        self.assertEqual(self.component.status["calibration_images"], {
+            "origin": "image", "x": "image", "y": "image",
+        })
+        await self.component.action("accept_calibration")
+        await task
+        self.assertEqual(self.component.status["state"], "completed_calibration")
+        self.component.database.insert_item.assert_awaited_once_with(
+            "uboe_vaoc", "calibration", self.component.calibration
+        )
+        self.assertEqual(self.component.klippy.run_gcode.await_count, 1)
+        self.assertIn("_UBOE_VAOC_GUARDED_LOAD", self.component.klippy.run_gcode.await_args.args[0])
 
     async def test_stable_measurements_require_confirmation_before_finish(self):
         results = [
@@ -357,6 +554,104 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.component.status["state"], "completed")
         self.component.database.delete_item.assert_awaited_once_with("uboe_vaoc", "pending")
         self.assertFalse(any("GUARDED_END" in call.args[0] for call in self.component.klippy.run_gcode.call_args_list))
+
+    async def test_reference_centering_requires_approval_and_journals_control_point(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(0)),
+            module.DetectionError("no hole"),
+        ])
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("awaiting_reference_center")
+        self.assertEqual(self.component.status["correction_xy"], [-0.1, 0.0])
+        self.assertFalse(any("GUARDED_CENTER_REFERENCE" in call.args[0]
+                             for call in self.component.klippy.run_gcode.call_args_list))
+        self.component.database.insert_item.assert_awaited_once_with(
+            "uboe_vaoc", "pending", {"x": 1.0, "y": 2.0, "control_x": 10.0, "control_y": 20.0}
+        )
+        await self.component.action("approve")
+        await self.wait_for("intervention")
+        await self.component.action("abort")
+        await task
+        commands = [call.args[0] for call in self.component.klippy.run_gcode.call_args_list]
+        self.assertTrue(any("GUARDED_CENTER_REFERENCE X=-0.100000" in command for command in commands))
+        self.assertTrue(any("GUARDED_RESTORE" in command and "CONTROL_X=10.000000000000" in command
+                            and "CONTROL_Y=20.000000000000" in command for command in commands))
+
+    async def test_t0_reload_drift_requires_centering_again(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(0)),
+        ])
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("awaiting_detection_confirmation")
+        await self.component.action("approve")
+        await self.wait_for("awaiting_reference_center")
+        self.assertEqual(self.component.status["correction_xy"], [-0.1, 0.0])
+        await self.component.action("abort")
+        await task
+        self.assertEqual(self.component.status["state"], "aborted")
+
+    async def test_t1_reload_drift_requires_centering_again(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [490, 400], "radius": 20}, printer_state(1)),
+        ])
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("awaiting_detection_confirmation")
+        await self.component.action("approve")
+        for _ in range(1000):
+            if self.component.capture.await_count >= 4 and self.component.status["state"] == "awaiting_detection_confirmation":
+                break
+            await asyncio.sleep(0.001)
+        else:
+            self.fail("T1 reload was not checked again")
+        self.assertEqual(self.component.status["correction_xy"], [-0.1, 0.0])
+        await self.component.action("abort")
+        await task
+        self.assertEqual(self.component.status["state"], "aborted")
+
+    async def test_t0_recentering_resets_consecutive_stability(self):
+        reference = lambda center: ("image", {"center": center, "radius": 20}, printer_state(0))
+        secondary = lambda center: ("image", {"center": center, "radius": 20}, printer_state(1))
+        self.component.capture = AsyncMock(side_effect=[
+            reference([480, 400]), secondary([481, 400]),
+            reference([490, 400]),
+            reference([480, 400]), secondary([481, 400]),
+            reference([480, 400]), secondary([481, 400]),
+        ])
+        task = asyncio.create_task(self.component.run("align", module.parse_settings(DEFAULTS, {})))
+        await self.wait_for("awaiting_reference_center")
+        await self.component.action("approve")
+        await self.wait_for("awaiting_confirmation")
+        self.assertEqual(self.component.capture.await_count, 7)
+        self.assertEqual(self.component.status["stable_iterations"], 2)
+        await self.component.action("abort")
+        await task
+
+    async def test_full_auto_centers_both_tools_but_requires_final_acceptance(self):
+        reference = lambda center: ("image", {"center": center, "radius": 20,
+                                               "requires_confirmation": True}, printer_state(0))
+        secondary = lambda center: ("image", {"center": center, "radius": 20,
+                                               "requires_confirmation": True}, printer_state(1))
+        self.component.capture = AsyncMock(side_effect=[
+            reference([490, 400]),
+            reference([480, 400]), secondary([490, 400]),
+            reference([480, 400]), secondary([480, 400]),
+            reference([480, 400]), secondary([480, 400]),
+        ])
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        task = asyncio.create_task(self.component.run("align", options))
+        await self.wait_for("awaiting_confirmation")
+        commands = [call.args[0] for call in self.component.klippy.run_gcode.call_args_list]
+        self.assertTrue(any("GUARDED_CENTER_REFERENCE X=-0.100000" in command for command in commands))
+        self.assertTrue(any("GUARDED_CORRECT X=-0.100000" in command for command in commands))
+        self.component.database.delete_item.assert_not_awaited()
+        await self.component.action("abort")
+        await task
+        self.assertEqual(self.component.status["state"], "aborted")
 
     async def test_correction_is_reviewed_and_abort_restores_offsets(self):
         self.component.capture = AsyncMock(side_effect=[
@@ -404,6 +699,23 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
                 await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
         self.assertEqual(http.fetch.await_count, 3)
         self.assertEqual(self.component.status["images"], {"T0": "third"})
+
+    async def test_full_auto_capture_stops_on_detected_size_mismatch(self):
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "width": 960, "height": 800,
+            "preview": "image", "outer": [480, 400, 200], "edge_support": 0.8,
+            "nozzle_diameter_candidates_mm": [0.6, 0.6],
+        })
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "differs"):
+                await self.component.capture(0, options)
+        self.assertEqual(self.component.status["images"], {"T0": "image"})
+        self.assertFalse(any("CORRECT" in call.args[0] or "CENTER_REFERENCE" in call.args[0]
+                             for call in self.component.klippy.run_gcode.call_args_list))
 
     async def test_capture_keeps_a_real_frame_and_propagates_review(self):
         response = Mock(body=b"snapshot")

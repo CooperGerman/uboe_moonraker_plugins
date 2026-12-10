@@ -29,6 +29,19 @@ class VisionTests(unittest.TestCase):
         self.assertAlmostEqual(result["center"][0], 505, delta=2)
         self.assertAlmostEqual(result["center"][1], 390, delta=2)
 
+    def test_mismatched_nozzle_size_is_not_full_auto_eligible(self):
+        image = np.full((800, 960, 3), 40, dtype=np.uint8)
+        cv2.circle(image, (480, 400), 200, (170, 170, 170), -1)
+        cv2.circle(image, (480, 400), 199, (240, 240, 240), 3)
+        cv2.circle(image, (505, 390), 20, (10, 10, 10), -1)
+        try:
+            result = self.vision.detect(image, 100, 4, 0.6)
+        except ValueError:
+            return
+        matches = all(abs(value - 0.6) <= 0.2 * 0.6
+                      for value in result["nozzle_diameter_candidates_mm"])
+        self.assertFalse(matches and result["edge_support"] >= 0.6)
+
     def test_blank_image_is_rejected(self):
         image = np.full((800, 960, 3), 50, dtype=np.uint8)
         with self.assertRaisesRegex(ValueError, "insufficient contrast"):
@@ -98,6 +111,17 @@ class VisionTests(unittest.TestCase):
         image = np.full((400, 400), 80, dtype=np.uint8)
         with self.assertRaisesRegex(ValueError, "radial nozzle hole"):
             self.vision.choose_radial_hole(image, 20, (200, 200), (200, 200), 130)
+
+    def test_calibration_preview_maps_positive_x_right_and_positive_y_up(self):
+        matrix = [0, 0.01, -0.01, 0]
+        reference = [100, 100]
+        positive_x = self.vision.calibration_display_point(matrix, reference, [100, 200])
+        positive_y = self.vision.calibration_display_point(matrix, reference, [0, 100])
+        center = 480
+        self.assertGreater(positive_x[0], center)
+        self.assertEqual(positive_x[1], center)
+        self.assertEqual(positive_y[0], center)
+        self.assertLess(positive_y[1], center)
 
     def test_conflicting_radial_candidate_is_rejected(self):
         image = np.full((800, 960, 3), 40, dtype=np.uint8)

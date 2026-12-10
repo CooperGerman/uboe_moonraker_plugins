@@ -24,12 +24,75 @@ class AlignmentError(Exception):
     pass
 
 
+def camera_center_offset(center: list[float], options: dict[str, Any]) -> tuple[float, float]:
+    dx = float(center[0]) - options["image_width"] / 2
+    dy = float(center[1]) - options["image_height"] / 2
+    a, b, c, d = options["pixel_to_xy"]
+    x, y = -(a * dx + b * dy), -(c * dx + d * dy)
+    if not math.isfinite(x) or not math.isfinite(y):
+        raise AlignmentError("Camera centering requires a finite detected center")
+    return x, y
+
+
+def camera_center_correction(center: list[float], options: dict[str, Any]) -> tuple[float, float]:
+    x, y = camera_center_offset(center, options)
+    distance = math.hypot(x, y)
+    if distance > options["max_total_mm"]:
+        raise AlignmentError("Camera centering exceeds the configured total motion limit")
+    if distance > options["max_step_mm"]:
+        scale = options["max_step_mm"] / distance
+        x, y = x * scale, y * scale
+    return x, y
+
+
+def validate_full_auto_detection(result: dict[str, Any], expected_nozzle: float):
+    candidates = result.get("nozzle_diameter_candidates_mm")
+    outer = result.get("outer")
+    support = result.get("edge_support")
+    if (not isinstance(outer, (list, tuple)) or len(outer) != 3
+            or not all(isinstance(value, (int, float)) and math.isfinite(value) for value in outer)
+            or outer[2] <= 0):
+        raise DetectionError("Full-auto requires a valid outer nozzle detection")
+    if (not isinstance(support, (int, float)) or not math.isfinite(support) or support < 0.6):
+        raise DetectionError("Full-auto nozzle hole detection has insufficient edge support")
+    if (not isinstance(candidates, (list, tuple)) or len(candidates) != 2
+            or not all(isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+                       for value in candidates)):
+        raise DetectionError("Full-auto requires two detected nozzle-size estimates")
+    if any(abs(value - expected_nozzle) > 0.2 * expected_nozzle for value in candidates):
+        raise DetectionError("Detected nozzle size differs from the configured nozzle size")
+
+
+def solve_pixel_to_xy(origin: list[float], x_sample: list[float], y_sample: list[float],
+                      origin_xy: list[float], x_xy: list[float], y_xy: list[float]) -> list[float]:
+    pixel_x = [x_sample[0] - origin[0], x_sample[1] - origin[1]]
+    pixel_y = [y_sample[0] - origin[0], y_sample[1] - origin[1]]
+    machine_x = [x_xy[0] - origin_xy[0], x_xy[1] - origin_xy[1]]
+    machine_y = [y_xy[0] - origin_xy[0], y_xy[1] - origin_xy[1]]
+    determinant = pixel_x[0] * pixel_y[1] - pixel_y[0] * pixel_x[1]
+    if abs(determinant) < 1e-6:
+        raise AlignmentError("Calibration pixel movements are too small or nearly parallel")
+    inverse = [pixel_y[1] / determinant, -pixel_y[0] / determinant,
+               -pixel_x[1] / determinant, pixel_x[0] / determinant]
+    matrix = [
+        machine_x[0] * inverse[0] + machine_y[0] * inverse[2],
+        machine_x[0] * inverse[1] + machine_y[0] * inverse[3],
+        machine_x[1] * inverse[0] + machine_y[1] * inverse[2],
+        machine_x[1] * inverse[1] + machine_y[1] * inverse[3],
+    ]
+    if not all(math.isfinite(value) for value in matrix):
+        raise AlignmentError("Calibration matrix is not finite")
+    if max(abs(value) for value in matrix) > 0.1:
+        raise AlignmentError("Calibration matrix exceeds the permitted scale")
+    return matrix
+
+
 def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
     allowed = {
         "max_iterations", "stable_iterations", "tolerance_mm", "repeatability_mm", "max_step_mm",
         "max_total_mm", "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
         "pixel_to_xy", "image_width", "image_height", "allow_unverified_motion",
-        "max_hole_offset_mm",
+        "max_hole_offset_mm", "full_auto",
     }
     unknown = set(overrides) - allowed
     if unknown:
@@ -41,6 +104,14 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     if not isinstance(value, bool):
         raise AlignmentError("allow_unverified_motion must be true or false")
     result["allow_unverified_motion"] = value
+    full_auto = result.get("full_auto", False)
+    if isinstance(full_auto, str) and full_auto.lower() in ("true", "false"):
+        full_auto = full_auto.lower() == "true"
+    if not isinstance(full_auto, bool):
+        raise AlignmentError("full_auto must be true or false")
+    if full_auto and not value:
+        raise AlignmentError("full_auto requires allow_unverified_motion: True")
+    result["full_auto"] = full_auto
     for key in ("max_iterations", "stable_iterations", "image_width", "image_height"):
         value = result[key]
         if isinstance(value, bool) or int(value) != float(value):
@@ -151,19 +222,25 @@ class UboeVaoc:
             "image_width": config.getint("image_width", 0),
             "image_height": config.getint("image_height", 0),
             "allow_unverified_motion": config.getboolean("allow_unverified_motion", False),
+            "full_auto": config.getboolean("full_auto", False),
         }
+        self.config_defaults = dict(self.defaults)
         self.status: dict[str, Any] = {"state": "idle", "message": ""}
+        self.calibration: dict[str, Any] | None = None
         self.task: asyncio.Task | None = None
         self.decision = asyncio.Queue(maxsize=1)
         self.action_pending = False
+        self.session_in_progress = False
         self.original: dict[str, float] | None = None
         self.server.register_remote_method("uboe_vaoc_auto_start", self.remote_start)
         self.server.register_remote_method("uboe_vaoc_auto_align", self.remote_align)
+        self.server.register_remote_method("uboe_vaoc_calibrate", self.remote_calibrate)
         self.server.register_remote_method("uboe_vaoc_action", self.remote_action)
         self.server.register_remote_method("uboe_vaoc_show", self.remote_show)
         self.server.register_endpoint("/server/uboe_vaoc/status", RequestType.GET, self.get_status)
         self.server.register_endpoint("/server/uboe_vaoc/start", RequestType.POST, self.api_start)
         self.server.register_endpoint("/server/uboe_vaoc/action", RequestType.POST, self.api_action)
+        self.server.register_endpoint("/server/uboe_vaoc/calibrate", RequestType.POST, self.api_calibrate)
         self.server.register_endpoint(
             "/server/uboe_vaoc/review", RequestType.GET, self.get_review,
             wrap_result=False, content_type="text/html; charset=UTF-8",
@@ -172,8 +249,13 @@ class UboeVaoc:
 
     async def component_init(self):
         self.original = await self.database.get_item("uboe_vaoc", "pending", None)
+        self.calibration = await self.database.get_item("uboe_vaoc", "calibration", None)
+        if isinstance(self.calibration, dict):
+            for key in ("pixels_per_mm", "outer_diameter_mm", "pixel_to_xy", "image_width", "image_height"):
+                if key in self.calibration:
+                    self.defaults[key] = self.calibration[key]
         if self.original is not None:
-            self.set_status("recovery", "An interrupted run needs its original XY offsets restored.")
+            self.set_status("recovery", "An interrupted run needs its journaled settings restored.")
         if self.archive is not None:
             await self.archive.start()
 
@@ -183,9 +265,14 @@ class UboeVaoc:
 
     def set_status(self, state: str, message: str, **values: Any):
         self.status.update(state=state, message=message, **values)
-        notification = {k: v for k, v in self.status.items() if k != "images"}
+        notification = {k: v for k, v in self.status.items()
+                if k not in ("images", "calibration_images")}
         self.server.send_event("uboe_vaoc:status", notification)
-        if state in ("intervention", "awaiting_detection_confirmation", "awaiting_confirmation", "recovery"):
+        if state in ("intervention", "awaiting_reference_center", "awaiting_detection_confirmation", "awaiting_confirmation",
+                     "recovery", "awaiting_calibration_reference", "awaiting_calibration_x",
+                     "awaiting_calibration_return_x", "awaiting_calibration_y",
+                     "awaiting_calibration_return_y", "awaiting_calibration_confirmation",
+                     "completed_calibration"):
             self.show_prompt()
         elif state == "error":
             self.server.send_event("server:gcode_response", f"!! Automatic VAOC failed: {message}")
@@ -193,6 +280,9 @@ class UboeVaoc:
 
     async def get_status(self, request: WebRequest):
         status = dict(self.status)
+        status["allow_unverified_motion_default"] = self.defaults["allow_unverified_motion"]
+        if self.calibration is not None:
+            status["stored_calibration"] = self.calibration
         if self.archive is not None:
             status["snapshot_archive"] = {
                 "backend": self.archive.backend,
@@ -210,14 +300,54 @@ class UboeVaoc:
         buttons = {
             "intervention": [("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                              ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
+            "awaiting_reference_center": [("Approve T0 centering", "UBOE_AUTO_VAOC_APPROVE", "warning"),
+                                          ("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
+                                          ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
             "awaiting_detection_confirmation": [("Approve correction", "UBOE_AUTO_VAOC_APPROVE", "warning"),
                                                  ("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                                                  ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
             "awaiting_confirmation": [("Accept alignment", "UBOE_AUTO_VAOC_ACCEPT", "primary"),
                                       ("Retry", "UBOE_AUTO_VAOC_RETRY", "warning"),
                                       ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
-            "recovery": [("Restore offsets", "UBOE_AUTO_VAOC_ABORT", "error")],
+            "recovery": [("Restore saved values", "UBOE_AUTO_VAOC_ABORT", "error")],
+            "awaiting_calibration_reference": [("Capture origin", "UBOE_AUTO_VAOC_CALIBRATION_CAPTURE", "primary"),
+                                                ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")],
+            "awaiting_calibration_x": [("Capture X jog", "UBOE_AUTO_VAOC_CALIBRATION_CAPTURE", "primary"),
+                                       ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")],
+            "awaiting_calibration_return_x": [("Confirm return to origin", "UBOE_AUTO_VAOC_CALIBRATION_RETURN", "primary"),
+                                               ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")],
+            "awaiting_calibration_y": [("Capture Y jog", "UBOE_AUTO_VAOC_CALIBRATION_CAPTURE", "primary"),
+                                       ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")],
+            "awaiting_calibration_return_y": [("Confirm return to origin", "UBOE_AUTO_VAOC_CALIBRATION_RETURN", "primary"),
+                                               ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")],
+            "awaiting_calibration_confirmation": [("Accept calibration", "UBOE_AUTO_VAOC_CALIBRATION_ACCEPT", "primary"),
+                                                  ("Retry", "UBOE_AUTO_VAOC_CALIBRATION_RETRY", "warning"),
+                                                  ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")],
+            "completed_calibration": [("Run alignment", "UBOE_AUTO_VAOC_ALIGN", "primary"),
+                                      ("Discard calibration", "UBOE_AUTO_VAOC_CALIBRATION_DISCARD", "error")],
         }.get(state)
+        if state in ("awaiting_calibration_x", "awaiting_calibration_return_x",
+                     "awaiting_calibration_y", "awaiting_calibration_return_y"):
+            expected = self.status.get("expected_position")
+            control = self.status.get("control_point")
+            offsets = self.status.get("saved_offsets")
+            jog = self.status.get("jog_mm")
+            if expected and control and offsets and jog:
+                moves = {
+                    "awaiting_calibration_x": (jog, 0, "capture_calibration", f"Jog X +{jog:.3f} mm and capture"),
+                    "awaiting_calibration_return_x": (-jog, 0, "confirm_calibration_return", "Return X to origin"),
+                    "awaiting_calibration_y": (0, jog, "capture_calibration", f"Jog Y +{jog:.3f} mm and capture"),
+                    "awaiting_calibration_return_y": (0, -jog, "confirm_calibration_return", "Return Y to origin"),
+                }
+                dx, dy, action, label = moves[state]
+                command = (
+                    f"UBOE_AUTO_VAOC_CALIBRATION_JOG X={dx:.6f} Y={dy:.6f} "
+                    f"EXPECTED_X={expected[0]:.9f} EXPECTED_Y={expected[1]:.9f} "
+                    f"CONTROL_X={control[0]:.9f} CONTROL_Y={control[1]:.9f} CONTROL_Z={control[2]:.9f} "
+                    f"OFFSET_X={offsets[0]:.9f} OFFSET_Y={offsets[1]:.9f} NEXT_ACTION={action}"
+                )
+                buttons = [(label, command, "primary"),
+                           ("Abort calibration", "UBOE_AUTO_VAOC_CALIBRATION_ABORT", "error")]
         if buttons is None:
             self.server.send_event("server:gcode_response", f"// Automatic VAOC: {state}")
             return
@@ -252,6 +382,17 @@ class UboeVaoc:
         await self.action(request.get_str("action"))
         return self.status
 
+    async def api_calibrate(self, request: WebRequest):
+        args = dict(request.get_args())
+        try:
+            unknown = set(args) - {"jog_mm", "allow_unverified_motion"}
+            if unknown:
+                raise AlignmentError(f"Unknown calibration settings: {', '.join(sorted(unknown))}")
+            self.start_calibration(args.get("jog_mm", 0.5), args.get("allow_unverified_motion"))
+        except (AlignmentError, TypeError, ValueError) as exc:
+            raise self.server.error(str(exc), 400) from exc
+        return self.status
+
     async def remote_action(self, action: str):
         try:
             await self.action(action)
@@ -260,6 +401,73 @@ class UboeVaoc:
             self.server.send_event("server:gcode_response", f"!! Automatic VAOC action failed: {exc}")
 
     async def action(self, action: str):
+        if action in ("session_start", "session_end"):
+            if (self.session_in_progress or self.action_pending or self.original is not None
+                    or (self.task is not None and not self.task.done())):
+                raise self.server.error("Cannot change VAOC session during automation or recovery", 409)
+            self.session_in_progress = True
+            try:
+                status = await self.query()
+                if status["print_stats"]["state"] in ("printing", "paused"):
+                    raise self.server.error("Cannot change VAOC session during a print", 409)
+                started = bool(status["gcode_macro _VAOC"]["is_started"])
+                if started != (action == "session_end"):
+                    raise self.server.error("VAOC session state changed", 409)
+                if started and "xyz" not in status["toolhead"]["homed_axes"]:
+                    raise self.server.error("Cannot end VAOC while axes are not homed", 409)
+                command = "_UBOE_VAOC_SESSION_START" if action == "session_start" else "_UBOE_VAOC_SESSION_END"
+                await self.klippy.run_gcode(command + "\nM400")
+            finally:
+                self.session_in_progress = False
+            return
+        if action == "discard_calibration":
+            if (self.session_in_progress or self.action_pending or (self.task is not None and not self.task.done())
+                    or self.original is not None):
+                raise self.server.error("Cannot discard calibration while VAOC work or recovery is active", 409)
+            if self.calibration is None:
+                raise self.server.error("No saved camera calibration to discard", 409)
+            self.action_pending = True
+            try:
+                await self.database.delete_item("uboe_vaoc", "calibration")
+                self.calibration = None
+                for key in ("pixels_per_mm", "outer_diameter_mm", "pixel_to_xy", "image_width", "image_height"):
+                    self.defaults[key] = self.config_defaults[key]
+                self.server.send_event("server:gcode_response", "// action:prompt_end")
+                self.status = {"state": "idle", "message": "Saved camera calibration discarded. No offsets or snapshots were changed."}
+                self.set_status("idle", self.status["message"])
+            finally:
+                self.action_pending = False
+            return
+        if self.status["state"] in (
+                "starting_calibration", "awaiting_calibration_reference",
+                "awaiting_calibration_x", "awaiting_calibration_return_x",
+                "awaiting_calibration_y", "awaiting_calibration_return_y",
+                "awaiting_calibration_confirmation"):
+            calibration_actions = {
+                "starting_calibration": {"abort_calibration"},
+                "awaiting_calibration_reference": {"capture_calibration", "abort_calibration"},
+                "awaiting_calibration_x": {"capture_calibration", "abort_calibration"},
+                "awaiting_calibration_return_x": {"confirm_calibration_return", "abort_calibration"},
+                "awaiting_calibration_y": {"capture_calibration", "abort_calibration"},
+                "awaiting_calibration_return_y": {"confirm_calibration_return", "abort_calibration"},
+                "awaiting_calibration_confirmation": {
+                    "accept_calibration", "retry_calibration", "abort_calibration"},
+            }
+            if action not in calibration_actions.get(self.status["state"], set()) or self.action_pending:
+                raise self.server.error("Action is not valid for the current calibration state", 409)
+            self.action_pending = True
+            queue_action = {
+                "capture_calibration": "capture_calibration",
+                "confirm_calibration_return": "confirm_calibration_return",
+                "abort_calibration": "abort",
+                "retry_calibration": "retry",
+                "accept_calibration": "accept",
+            }[action]
+            self.decision.put_nowait(queue_action)
+            self.server.send_event("server:gcode_response", "// action:prompt_end")
+            if queue_action == "abort":
+                self.set_status(self.status["state"], "Calibration abort requested.")
+            return
         if self.status["state"] == "recovery" and action == "abort":
             if self.action_pending:
                 raise self.server.error("Offset restoration is already in progress", 409)
@@ -267,14 +475,21 @@ class UboeVaoc:
             try:
                 await self.restore()
                 self.server.send_event("server:gcode_response", "// action:prompt_end")
-                self.set_status("aborted", "Original XY offsets restored. VAOC was left open.")
+                self.set_status("aborted", "Journaled values restored. VAOC was left open.")
             finally:
                 self.action_pending = False
             return
         allowed = {
             "starting": {"abort"},
             "running": {"abort"},
+            "awaiting_calibration_reference": {"capture_calibration", "abort_calibration"},
+            "awaiting_calibration_x": {"capture_calibration", "abort_calibration"},
+            "awaiting_calibration_return_x": {"confirm_calibration_return", "abort_calibration"},
+            "awaiting_calibration_y": {"capture_calibration", "abort_calibration"},
+            "awaiting_calibration_return_y": {"confirm_calibration_return", "abort_calibration"},
+            "awaiting_calibration_confirmation": {"accept_calibration", "retry_calibration", "abort_calibration"},
             "intervention": {"retry", "abort"},
+            "awaiting_reference_center": {"approve", "retry", "abort"},
             "awaiting_detection_confirmation": {"approve", "retry", "abort"},
             "awaiting_confirmation": {"accept", "retry", "abort"},
         }
@@ -299,6 +514,43 @@ class UboeVaoc:
     def remote_align(self, **overrides: Any):
         self._remote("align", overrides)
 
+    def remote_calibrate(self, jog_mm: float = 0.5, allow_unverified_motion: bool | str | None = None):
+        try:
+            self.start_calibration(jog_mm, allow_unverified_motion)
+        except (AlignmentError, TypeError, ValueError) as exc:
+            logging.error("VAOC calibration request rejected: %s", exc)
+            self.server.send_event("server:gcode_response", f"!! Assisted VAOC calibration rejected: {exc}")
+            if self.task is None or self.task.done():
+                self.set_status("error", str(exc))
+
+    def start_calibration(self, jog_mm: float, allow_unverified_motion: bool | str | None = None):
+        if self.session_in_progress:
+            raise AlignmentError("VAOC session control is in progress")
+        if self.task is not None and not self.task.done():
+            raise AlignmentError("VAOC automation is already running")
+        if self.original is not None:
+            raise AlignmentError("Restore the interrupted VAOC run before calibrating")
+        try:
+            distance = float(jog_mm)
+        except (TypeError, ValueError) as exc:
+            raise AlignmentError("Calibration jog distance must be numeric") from exc
+        if not math.isfinite(distance) or not 0.1 <= distance <= 1:
+            raise AlignmentError("Calibration jog distance must be between 0.1 and 1 mm")
+        allow_auto = (self.defaults["allow_unverified_motion"] if allow_unverified_motion is None
+                      else allow_unverified_motion)
+        if isinstance(allow_auto, str):
+            if allow_auto.lower() not in ("true", "false"):
+                raise AlignmentError("allow_unverified_motion must be true or false")
+            allow_auto = allow_auto.lower() == "true"
+        if not isinstance(allow_auto, bool):
+            raise AlignmentError("allow_unverified_motion must be true or false")
+        self.status = {"state": "starting_calibration", "message": "Starting assisted VAOC calibration",
+                       "mode": "calibration", "jog_mm": distance,
+                       "automatic_jogs": bool(allow_auto)}
+        self.decision = asyncio.Queue(maxsize=1)
+        self.action_pending = False
+        self.task = asyncio.create_task(self.run_calibration(distance, bool(allow_auto)))
+
     def _remote(self, mode: str, overrides: dict[str, Any]):
         try:
             self.start(mode, overrides)
@@ -308,7 +560,189 @@ class UboeVaoc:
             if self.task is None or self.task.done():
                 self.set_status("error", str(exc))
 
+    async def run_calibration(self, jog_mm: float, automatic_jogs: bool):
+        origin_xy = None
+        try:
+            status = await self.query()
+            self.check_printer(status, True)
+            await self.klippy.run_gcode("_UBOE_VAOC_GUARDED_LOAD T=0\nM400")
+            status = await self.check_active(0)
+            position = status["gcode_move"]["gcode_position"]
+            variables = status["save_variables"]["variables"]
+            if any(abs(position[i] - float(variables[key])) > 0.0001 for i, key in
+                   enumerate(("idex_xcontrolpoint", "idex_ycontrolpoint", "idex_zcontrolpoint"))):
+                raise AlignmentError("T0 is not at the saved VAOC control point")
+
+            while True:
+                choice = await self.wait_calibration_action(
+                    "awaiting_calibration_reference",
+                    "T0 is loaded. Verify its nozzle hole, then capture the origin.")
+                if choice == "abort":
+                    self.set_status("aborted", "Calibration aborted; manual jogs are not moved automatically.")
+                    return
+                origin = await self.capture_calibration_snapshot(0)
+                origin_center = origin["center"]
+                origin_xy = origin["machine_xy"]
+
+                if automatic_jogs:
+                    await self.run_calibration_jog(jog_mm, 0)
+                    x_sample = await self.capture_calibration_snapshot(0)
+                    await self.run_calibration_jog(-jog_mm, 0)
+                    await self.run_calibration_jog(0, jog_mm)
+                    y_sample = await self.capture_calibration_snapshot(0)
+                    await self.run_calibration_jog(0, -jog_mm)
+                    await self.confirm_calibration_origin(origin_xy)
+                else:
+                    choice = await self.wait_calibration_action(
+                        "awaiting_calibration_x",
+                        f"Jog T0 +{jog_mm:.3f} mm in machine X, keep Y unchanged, then capture X.",
+                        expected_position=origin["machine_position"], control_point=origin["control_point"],
+                        saved_offsets=origin["saved_offsets"], jog_mm=jog_mm)
+                    if choice == "abort":
+                        self.set_status("aborted", "Calibration aborted; return T0 to the VAOC origin manually.")
+                        return
+                    x_sample = await self.capture_calibration_snapshot(0)
+                    choice = await self.wait_calibration_action(
+                        "awaiting_calibration_return_x",
+                        "Return T0 to the captured origin, then confirm before the Y jog.",
+                        expected_position=x_sample["machine_position"], control_point=x_sample["control_point"],
+                        saved_offsets=x_sample["saved_offsets"], jog_mm=jog_mm)
+                    if choice == "abort":
+                        self.set_status("aborted", "Calibration aborted; return T0 to the VAOC origin manually.")
+                        return
+                    await self.confirm_calibration_origin(origin_xy)
+                    choice = await self.wait_calibration_action(
+                        "awaiting_calibration_y",
+                        f"From the origin, jog T0 +{jog_mm:.3f} mm in machine Y, then capture Y.",
+                        expected_position=origin["machine_position"], control_point=origin["control_point"],
+                        saved_offsets=origin["saved_offsets"], jog_mm=jog_mm)
+                    if choice == "abort":
+                        self.set_status("aborted", "Calibration aborted; return T0 to the VAOC origin manually.")
+                        return
+                    y_sample = await self.capture_calibration_snapshot(0)
+                    choice = await self.wait_calibration_action(
+                        "awaiting_calibration_return_y",
+                        "Return T0 to the captured origin, then confirm the measurements.",
+                        expected_position=y_sample["machine_position"], control_point=y_sample["control_point"],
+                        saved_offsets=y_sample["saved_offsets"], jog_mm=jog_mm)
+                    if choice == "abort":
+                        self.set_status("aborted", "Calibration aborted; return T0 to the VAOC origin manually.")
+                        return
+                    await self.confirm_calibration_origin(origin_xy)
+
+                matrix = solve_pixel_to_xy(origin_center, x_sample["center"], y_sample["center"],
+                                           origin_xy, x_sample["machine_xy"], y_sample["machine_xy"])
+                x_delta = [x_sample["machine_xy"][0] - origin_xy[0],
+                           x_sample["machine_xy"][1] - origin_xy[1]]
+                y_delta = [y_sample["machine_xy"][0] - origin_xy[0],
+                           y_sample["machine_xy"][1] - origin_xy[1]]
+                if (not 0.1 <= x_delta[0] <= 1 or abs(x_delta[1]) > 0.05
+                        or not 0.1 <= y_delta[1] <= 1 or abs(y_delta[0]) > 0.05):
+                    raise AlignmentError("Calibration samples must be positive, axis-aligned X and Y jogs")
+                x_distance = math.dist(origin_xy, x_sample["machine_xy"])
+                y_distance = math.dist(origin_xy, y_sample["machine_xy"])
+                if not 0.1 <= x_distance <= 1 or not 0.1 <= y_distance <= 1:
+                    raise AlignmentError("Measured calibration jogs must each be between 0.1 and 1 mm")
+                pixels_per_mm = (
+                    math.dist(origin_center, x_sample["center"]) / x_distance
+                    + math.dist(origin_center, y_sample["center"]) / y_distance
+                ) / 2
+                if not 5 <= pixels_per_mm <= 5000:
+                    raise AlignmentError("Measured pixels-per-mm scale is outside the supported range")
+                outer_diameter = float(self.defaults["outer_diameter_mm"])
+                if not 0.5 <= outer_diameter <= 30:
+                    raise AlignmentError("Configure a measured outer_diameter_mm before calibration")
+                calibration = {
+                    "pixel_to_xy": matrix,
+                    "pixels_per_mm": round(pixels_per_mm, 6),
+                    "outer_diameter_mm": outer_diameter,
+                    "image_width": int(self.defaults["image_width"] or origin["width"]),
+                    "image_height": int(self.defaults["image_height"] or origin["height"]),
+                }
+                calibration_images = {}
+                for key, sample in (("origin", origin), ("x", x_sample), ("y", y_sample)):
+                    result = await self.vision({
+                        "operation": "calibration_preview",
+                        "image": sample["source_image"],
+                        "pixel_to_xy": matrix,
+                        "reference": origin_center,
+                        "point": sample["center"],
+                        "hole_diameter_mm": sample["nozzle_diameter_mm"],
+                        "outer_diameter_mm": outer_diameter,
+                    })
+                    calibration_images[key] = result["preview"]
+                choice = await self.wait_calibration_action(
+                    "awaiting_calibration_confirmation",
+                    "Review all three calibration captures before saving.",
+                    calibration_images=calibration_images,
+                    calibration=calibration,
+                    calibration_jog_mm=jog_mm,
+                    measured_x_mm=x_distance,
+                    measured_y_mm=y_distance,
+                )
+                if choice == "abort":
+                    self.set_status("aborted", "Calibration aborted; no settings were changed.")
+                    return
+                if choice == "retry":
+                    continue
+                if choice == "accept":
+                    if self.calibration is None:
+                        await self.database.insert_item("uboe_vaoc", "calibration", calibration)
+                    else:
+                        await self.database.update_item("uboe_vaoc", "calibration", calibration)
+                    self.calibration = calibration
+                    for key, value in calibration.items():
+                        self.defaults[key] = value
+                    self.set_status("completed_calibration",
+                                    "Calibration accepted and saved for this printer.",
+                                    calibration=calibration)
+                    return
+        except AbortRequested:
+            message = "Assisted calibration aborted."
+            if not automatic_jogs and origin_xy is not None:
+                message += " If T0 is offset, return it to the VAOC origin manually."
+            self.set_status("aborted", message)
+        except Exception as exc:
+            logging.exception("Assisted VAOC calibration failed")
+            message = str(exc)
+            if not automatic_jogs and origin_xy is not None:
+                message += " If T0 is offset, return it to the VAOC origin manually."
+            self.set_status("error", message)
+        finally:
+            if automatic_jogs and origin_xy is not None:
+                try:
+                    status = await self.check_active(0)
+                    position = status["gcode_move"]["gcode_position"]
+                    dx, dy = origin_xy[0] - position[0], origin_xy[1] - position[1]
+                    if math.hypot(dx, dy) > 0.02:
+                        if abs(dx) > 1 or abs(dy) > 1:
+                            raise AlignmentError("Cannot safely return automatic calibration jog to origin")
+                        await self.run_calibration_jog(dx, dy)
+                except Exception:
+                    logging.exception("Could not return T0 to the calibration origin")
+
+    async def wait_calibration_action(self, state: str, message: str, **values: Any):
+        self.action_pending = False
+        self.set_status(state, message, **values)
+        choice = await self.decision.get()
+        self.action_pending = False
+        return choice
+
+    async def run_calibration_jog(self, dx: float, dy: float):
+        status = await self.check_active(0)
+        position = status["gcode_move"]["gcode_position"]
+        variables = status["save_variables"]["variables"]
+        await self.klippy.run_gcode(
+            f"_UBOE_VAOC_GUARDED_CALIBRATION_JOG X={dx:.6f} Y={dy:.6f} "
+            f"EXPECTED_X={position[0]:.9f} EXPECTED_Y={position[1]:.9f} "
+            f"OFFSET_X={variables['idex_xoffset']:.9f} OFFSET_Y={variables['idex_yoffset']:.9f} "
+            f"CONTROL_X={variables['idex_xcontrolpoint']:.9f} "
+            f"CONTROL_Y={variables['idex_ycontrolpoint']:.9f} "
+            f"CONTROL_Z={variables['idex_zcontrolpoint']:.9f}\nM400")
+
     def start(self, mode: str, overrides: dict[str, Any]):
+        if self.session_in_progress:
+            raise AlignmentError("VAOC session control is in progress")
         if self.task is not None and not self.task.done():
             raise AlignmentError("VAOC automation is already running")
         if self.original is not None:
@@ -316,7 +750,8 @@ class UboeVaoc:
         if mode not in ("start", "align"):
             raise AlignmentError("mode must be start or align")
         options = parse_settings(self.defaults, overrides)
-        self.status = {"state": "starting", "message": "Checking printer", "mode": mode}
+        self.status = {"state": "starting", "message": "Checking printer", "mode": mode,
+                   "full_auto": options["full_auto"]}
         self.decision = asyncio.Queue(maxsize=1)
         self.action_pending = False
         self.task = asyncio.create_task(self.run(mode, options))
@@ -340,6 +775,79 @@ class UboeVaoc:
             raise AlignmentError("gcode_macro _VAOC must define variable_done")
         if int(status["gcode_macro RatOS"]["default_toolhead"]) != 0:
             raise AlignmentError("Automatic alignment currently requires T0 as the default tool")
+
+    async def capture_calibration_snapshot(self, tool: int):
+        before = await self.check_active(tool)
+        await self.klippy.run_gcode("M400")
+        await asyncio.sleep(float(self.defaults["settle_seconds"]))
+        before = await self.check_active(tool)
+        position = before["gcode_move"]["gcode_position"]
+        variables = before["save_variables"]["variables"]
+        if abs(position[2] - float(variables["idex_zcontrolpoint"])) > 0.0001:
+            raise AlignmentError("Calibration toolhead Z changed from the VAOC control point")
+        if (abs(position[0] - float(variables["idex_xcontrolpoint"])) > 1.01
+                or abs(position[1] - float(variables["idex_ycontrolpoint"])) > 1.01):
+            raise AlignmentError("Calibration jog exceeded the one-millimeter bound")
+        response = await AsyncHTTPClient().fetch(
+            HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
+                        headers={"Cache-Control": "no-cache"})
+        )
+        if len(response.body) > 20 * 1024 * 1024:
+            raise AlignmentError("Snapshot is larger than 20 MiB")
+        sizes = variables.get("nozzle_sizes")
+        if not isinstance(sizes, (list, tuple)) or len(sizes) <= tool:
+            raise AlignmentError("saved_variables.nozzle_sizes is missing for the active tool")
+        nozzle = float(sizes[tool])
+        if not math.isfinite(nozzle) or not 0.1 <= nozzle <= 2:
+            raise AlignmentError("Invalid saved nozzle diameter")
+        provisional_ppm = float(self.defaults["pixels_per_mm"])
+        if not 5 <= provisional_ppm <= 5000:
+            provisional_ppm = 160
+        provisional_outer = float(self.defaults["outer_diameter_mm"])
+        if not 0.5 <= provisional_outer <= 30:
+            provisional_outer = 12.5
+        width = int(self.defaults["image_width"] or 3840)
+        height = int(self.defaults["image_height"] or 3104)
+        image = base64.b64encode(response.body).decode("ascii")
+        if self.archive is not None:
+            await self.archive.store(response.body, {
+                "source": "assisted_vaoc_calibration",
+                "tool": f"T{tool}",
+                "position": position,
+                "settings": {"pixels_per_mm": provisional_ppm,
+                              "outer_diameter_mm": provisional_outer,
+                              "jog_mm": self.status.get("jog_mm")},
+            })
+        result = await self.vision({
+            "operation": "calibration_detect", "image": image,
+            "pixels_per_mm": provisional_ppm,
+            "nozzle_diameter": nozzle,
+            "search_radius_mm": 1.5,
+        })
+        if "error" in result:
+            preview = result.get("preview")
+            if preview:
+                self.status["images"] = {f"T{tool}": preview}
+            raise DetectionError(f"T{tool}: {result['error']}")
+        if (result["width"], result["height"]) != (width, height):
+            raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
+        current = await self.check_active(tool)
+        if current["gcode_move"]["gcode_position"] != position:
+            raise AlignmentError("Printer position changed during calibration image recognition")
+        result["machine_xy"] = [float(position[0]), float(position[1])]
+        result["machine_position"] = [float(position[0]), float(position[1]), float(position[2])]
+        result["control_point"] = [float(variables[key]) for key in
+                       ("idex_xcontrolpoint", "idex_ycontrolpoint", "idex_zcontrolpoint")]
+        result["saved_offsets"] = [float(variables[key]) for key in ("idex_xoffset", "idex_yoffset")]
+        result["source_image"] = image
+        result["nozzle_diameter_mm"] = nozzle
+        return result
+
+    async def confirm_calibration_origin(self, origin_xy: list[float]):
+        status = await self.check_active(0)
+        position = status["gcode_move"]["gcode_position"]
+        if math.dist(position[:2], origin_xy) > 0.02:
+            raise AlignmentError("T0 has not returned to the calibration origin within 0.02 mm")
 
     async def check_active(self, tool: int):
         status = await self.query()
@@ -404,6 +912,12 @@ class UboeVaoc:
             if "error" in result:
                 self.status["images"] = {f"T{tool}": result["preview"]}
                 raise DetectionError(f"T{tool}: {result['error']}")
+            if options["full_auto"]:
+                try:
+                    validate_full_auto_detection(result, nozzle)
+                except DetectionError:
+                    self.status["images"] = {f"T{tool}": result.get("preview")}
+                    raise
             if (result["width"], result["height"]) != (options["image_width"], options["image_height"]):
                 raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
             current = await self.check_active(tool)
@@ -442,7 +956,11 @@ class UboeVaoc:
         if status["print_stats"]["state"] in ("printing", "paused"):
             raise AlignmentError("Cannot restore offsets during an active or paused print")
         x, y = self.original["x"], self.original["y"]
-        await self.klippy.run_gcode(f"_UBOE_VAOC_GUARDED_RESTORE X={x:.12f} Y={y:.12f}")
+        control = ""
+        if "control_x" in self.original and "control_y" in self.original:
+            control = (f" CONTROL_X={self.original['control_x']:.12f}"
+                       f" CONTROL_Y={self.original['control_y']:.12f}")
+        await self.klippy.run_gcode(f"_UBOE_VAOC_GUARDED_RESTORE X={x:.12f} Y={y:.12f}{control}")
         await self.database.delete_item("uboe_vaoc", "pending")
         self.original = None
 
@@ -452,7 +970,9 @@ class UboeVaoc:
             status = await self.query()
             self.check_printer(status, mode == "align")
             values = status["save_variables"]["variables"]
-            original = {"x": float(values["idex_xoffset"]), "y": float(values["idex_yoffset"])}
+            original = {"x": float(values["idex_xoffset"]), "y": float(values["idex_yoffset"]),
+                        "control_x": float(values["idex_xcontrolpoint"]),
+                        "control_y": float(values["idex_ycontrolpoint"])}
             if not all(math.isfinite(v) for v in original.values()):
                 raise AlignmentError("Current XY offsets are invalid")
             await self.database.insert_item("uboe_vaoc", "pending", original)
@@ -465,15 +985,64 @@ class UboeVaoc:
             stable = 0
             total = 0.0
             iteration = 0
+            centering_attempts = 0
             while iteration < options["max_iterations"]:
                 self.check_abort()
                 self.set_status("running", "Measuring both nozzles", iteration=iteration + 1,
-                                stable_iterations=stable, images={})
+                                stable_iterations=stable, correction_xy=None, images={})
                 try:
                     await self.klippy.run_gcode("_UBOE_VAOC_GUARDED_LOAD T=0\nM400")
                     self.check_abort()
                     image0, t0, status0 = await self.capture(0, options)
                     self.check_abort()
+                    center_x, center_y = camera_center_correction(t0["center"], options)
+                    center_step = math.hypot(center_x, center_y)
+                    reference_error = math.hypot(*camera_center_offset(t0["center"], options))
+                    if reference_error >= options["tolerance_mm"]:
+                        if centering_attempts >= options["max_iterations"] or total + center_step > options["max_total_mm"]:
+                            raise AlignmentError("Camera centering exceeded the configured motion or iteration limit")
+                        if not options["full_auto"]:
+                            nozzle = status0["save_variables"]["variables"]["nozzle_sizes"][0]
+                            result = await self.vision({
+                                "operation": "calibration_preview", "image": image0,
+                                "pixel_to_xy": options["pixel_to_xy"],
+                                "reference": [options["image_width"] / 2, options["image_height"] / 2],
+                                "point": t0["center"], "hole_diameter_mm": nozzle,
+                                "outer_diameter_mm": options["outer_diameter_mm"],
+                            })
+                            self.set_status("awaiting_reference_center",
+                                            "Review T0 detection and the camera-centering move.",
+                                            images={"T0": result["preview"]},
+                                            correction_xy=[center_x, center_y])
+                            choice = await self.decision.get()
+                            if choice == "abort":
+                                await self.restore()
+                                self.set_status("aborted", "Original XY offsets and control point restored. VAOC was left open.")
+                                return
+                            self.action_pending = False
+                            if choice == "retry":
+                                continue
+                        else:
+                            self.set_status("running", "Centering T0 over the camera.",
+                                            correction_xy=[center_x, center_y])
+                        current = await self.check_active(0)
+                        position = current["gcode_move"]["gcode_position"]
+                        saved = current["save_variables"]["variables"]
+                        if (position != status0["gcode_move"]["gcode_position"] or
+                                saved != status0["save_variables"]["variables"]):
+                            raise AlignmentError("Printer position or saved variables changed before T0 centering")
+                        self.check_abort()
+                        await self.klippy.run_gcode(
+                            f"_UBOE_VAOC_GUARDED_CENTER_REFERENCE X={center_x:.6f} Y={center_y:.6f} "
+                            f"EXPECTED_X={position[0]:.9f} EXPECTED_Y={position[1]:.9f} "
+                            f"OFFSET_X={saved['idex_xoffset']:.9f} OFFSET_Y={saved['idex_yoffset']:.9f} "
+                            f"CONTROL_X={saved['idex_xcontrolpoint']:.9f} "
+                            f"CONTROL_Y={saved['idex_ycontrolpoint']:.9f} "
+                            f"CONTROL_Z={saved['idex_zcontrolpoint']:.9f}\nM400")
+                        total += center_step
+                        centering_attempts += 1
+                        stable = 0
+                        continue
                     await self.check_active(0)
                     await self.klippy.run_gcode("_UBOE_VAOC_GUARDED_LOAD T=1\nM400")
                     self.check_abort()
@@ -483,7 +1052,7 @@ class UboeVaoc:
                     self.set_status("intervention", str(exc), tool=None)
                     if await self.decision.get() == "abort":
                         await self.restore()
-                        self.set_status("aborted", "Original XY offsets restored. VAOC was left open.")
+                        self.set_status("aborted", "Journaled values restored. VAOC was left open.")
                         return
                     self.action_pending = False
                     stable = 0
@@ -499,22 +1068,31 @@ class UboeVaoc:
                 a, b, c, d = options["pixel_to_xy"]
                 x, y = -(a * dx + b * dy), -(c * dx + d * dy)
                 residual = math.hypot(x, y)
-                stable = stable + 1 if residual < options["tolerance_mm"] else 0
+                t1_error = math.hypot(*camera_center_offset(t1["center"], options))
+                centered = reference_error < options["tolerance_mm"] and t1_error < options["tolerance_mm"]
+                stable = stable + 1 if centered and residual < options["tolerance_mm"] else 0
                 self.status.update(residual_mm=residual, correction_xy=[x, y],
+                                   camera_center_errors_mm=[reference_error, t1_error],
                                    iteration=iteration, stable_iterations=stable)
                 if stable >= options["stable_iterations"]:
                     previews = {}
                     for tool, image, detection in ((0, image0, t0), (1, image1, t1)):
-                        result = await self.vision({"operation": "preview", "image": image,
-                                                    "detection": detection, "target": t0["center"],
-                                                    "crop_half": max(100, 6 * max(t0["radius"], t1["radius"]))})
+                        nozzle = status0["save_variables"]["variables"]["nozzle_sizes"][tool]
+                        result = await self.vision({
+                            "operation": "calibration_preview", "image": image,
+                            "pixel_to_xy": options["pixel_to_xy"],
+                            "reference": [options["image_width"] / 2, options["image_height"] / 2],
+                            "point": detection["center"],
+                            "hole_diameter_mm": nozzle,
+                            "outer_diameter_mm": options["outer_diameter_mm"],
+                        })
                         previews[f"T{tool}"] = result["preview"]
                     self.set_status("awaiting_confirmation", "Review the nozzles before accepting.",
                                     images=previews)
                     choice = await self.decision.get()
                     if choice == "abort":
                         await self.restore()
-                        self.set_status("aborted", "Original XY offsets restored. VAOC was left open.")
+                        self.set_status("aborted", "Journaled values restored. VAOC was left open.")
                         return
                     if choice == "accept":
                         current = await self.check_active(1)
@@ -540,28 +1118,39 @@ class UboeVaoc:
                     stable = 0
                     self.action_pending = False
                     continue
-                if residual < options["tolerance_mm"]:
+                if centered and residual < options["tolerance_mm"]:
                     continue
-                step = min(residual, options["max_step_mm"])
+                if t1_error >= options["tolerance_mm"]:
+                    x, y = camera_center_correction(t1["center"], options)
+                    step = math.hypot(x, y)
+                else:
+                    step = min(residual, options["max_step_mm"])
+                    x *= step / residual
+                    y *= step / residual
                 if total + step > options["max_total_mm"]:
                     raise AlignmentError("Correction exceeds configured safety limit")
-                x *= step / residual
-                y *= step / residual
                 self.status["correction_xy"] = [x, y]
-                if (not options["allow_unverified_motion"] or
-                        t0.get("requires_confirmation") or t1.get("requires_confirmation")):
+                if (not options["full_auto"] and
+                    (not options["allow_unverified_motion"] or
+                     t0.get("requires_confirmation") or t1.get("requires_confirmation"))):
                     previews = {}
                     for tool, image, detection in ((0, image0, t0), (1, image1, t1)):
-                        result = await self.vision({"operation": "preview", "image": image,
-                                                    "detection": detection, "target": t0["center"],
-                                                    "crop_half": max(100, 6 * max(t0["radius"], t1["radius"]))})
+                        nozzle = status0["save_variables"]["variables"]["nozzle_sizes"][tool]
+                        result = await self.vision({
+                            "operation": "calibration_preview", "image": image,
+                            "pixel_to_xy": options["pixel_to_xy"],
+                            "reference": [options["image_width"] / 2, options["image_height"] / 2],
+                            "point": detection["center"],
+                            "hole_diameter_mm": nozzle,
+                            "outer_diameter_mm": options["outer_diameter_mm"],
+                        })
                         previews[f"T{tool}"] = result["preview"]
                     self.set_status("awaiting_detection_confirmation",
                                     "Verify both detected holes before the correction.", images=previews)
                     choice = await self.decision.get()
                     if choice == "abort":
                         await self.restore()
-                        self.set_status("aborted", "Original XY offsets restored. VAOC was left open.")
+                        self.set_status("aborted", "Journaled values restored. VAOC was left open.")
                         return
                     if choice == "retry":
                         stable = 0
@@ -569,6 +1158,8 @@ class UboeVaoc:
                         continue
                     self.action_pending = False
                     self.set_status("running", "Applying approved correction.", images={})
+                else:
+                    self.set_status("running", "Centering T1 over the camera.", correction_xy=[x, y])
                 self.check_abort()
                 status = await self.check_active(1)
                 position = status["gcode_move"]["gcode_position"]
@@ -591,7 +1182,7 @@ class UboeVaoc:
             try:
                 if self.original is not None:
                     await self.restore()
-                    message = "Original XY offsets restored. VAOC was left open."
+                    message = "Journaled values restored. VAOC was left open."
                 else:
                     message = "Run aborted before changing offsets."
                 self.set_status("aborted", message)
@@ -604,7 +1195,7 @@ class UboeVaoc:
             if self.original is not None:
                 try:
                     await self.restore()
-                    message += " Original XY offsets restored; VAOC was left open."
+                    message += " Journaled values restored; VAOC was left open."
                 except Exception as restore_exc:
                     logging.exception("Automatic VAOC offset restoration failed")
                     message += f" Offset restoration failed: {restore_exc}. Use recovery before printing."

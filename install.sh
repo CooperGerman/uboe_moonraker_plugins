@@ -30,6 +30,12 @@ for f in "${SCRIPT_DIR}"/*.py ; do
 		base=$(basename "$f")
 		rm -f "${MOONRAKER_DIR}/components/${base}"
 		ln -sf "${SCRIPT_DIR}/${base}" "${MOONRAKER_DIR}/components/${base}"
+        cache_pattern="${MOONRAKER_DIR}/components/__pycache__/${base%.py}."*.pyc
+        for cached_file in ${cache_pattern}; do
+            if [ -f "$cached_file" ]; then
+                rm -f "$cached_file"
+            fi
+        done
 		echo "Linked: ${base}"
 		# Add the symlinked file to git's local exclude list to avoid it showing as untracked
 		exclude_entry="moonraker/components/${base}"
@@ -39,6 +45,29 @@ for f in "${SCRIPT_DIR}"/*.py ; do
 		fi
 	fi
 done
+
+# Link VAOC Klipper macros at the configured destination.
+# Regular files are preserved only when they differ from the repository source.
+if [ -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg" ]; then
+    VAOC_CFG_DIR="${UBOE_VAOC_CFG_DIR:-${HOME}/printer_data/config}"
+    VAOC_CFG_PATH="${VAOC_CFG_DIR}/uboe_vaoc.cfg"
+    mkdir -p "${VAOC_CFG_DIR}"
+    if [ -L "${VAOC_CFG_PATH}" ]; then
+        ln -sfn "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"
+        echo "Linked VAOC Klipper config: ${VAOC_CFG_PATH}"
+    elif [ -e "${VAOC_CFG_PATH}" ]; then
+        if cmp -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"; then
+            rm -f "${VAOC_CFG_PATH}"
+            ln -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"
+            echo "Migrated unchanged Klipper config to symlink: ${VAOC_CFG_PATH}"
+        else
+            echo "Preserved customized Klipper config: ${VAOC_CFG_PATH}"
+        fi
+    else
+        ln -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"
+        echo "Linked VAOC Klipper config: ${VAOC_CFG_PATH}"
+    fi
+fi
 
 # activate moonraker venv and install requirements.txt
 if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then

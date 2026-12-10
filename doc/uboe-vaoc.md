@@ -10,20 +10,25 @@ are included.
 ## Algorithm
 
 The following describes the experimental implementation in this checkout,
-not necessarily the version installed on a printer. It finds the sock to
-constrain the image search; it does not physically center the sock.
+not necessarily the version installed on a printer. Each T0 selection is
+measured and, if necessary, moved to center the nozzle hole on the camera.
+T1 is then measured and corrected toward the same center. Both centering and
+the relative nozzle residual must pass on consecutive tool reloads.
 
 ```mermaid
 flowchart TD
-    A["Start: align existing VAOC or start VAOC"] --> B["Check printer and settings; journal original XY offsets"]
+    A["Start: align existing VAOC or start VAOC"] --> B["Check printer and settings; journal original XY offsets and T0 control point"]
     B --> C["Load T0 at VAOC control point; capture and detect three frames"]
-    C --> D["Load T1 at VAOC control point; capture and detect three frames"]
+    C --> C1{"T0 centered?"}
+    C1 -- No --> C2["Review or automatically center T0, then remeasure"]
+    C2 --> C
+    C1 -- Yes --> D["Load T1 at VAOC control point; capture and detect three frames"]
     D --> E{"Both detections valid and each set repeatable?"}
     E -- No --> F["Pause for intervention"]
     F -- Retry --> C
-    F -- Abort --> R["Attempt to restore original offsets; leave VAOC open"]
+    F -- Abort --> R["Attempt to restore original offsets and control point; leave VAOC open"]
     E -- Yes --> G["Map T1 - T0 pixel displacement to XY; negate for correction"]
-    G --> H{"Residual below tolerance?"}
+    G --> H{"Both nozzles centered and residual below tolerance?"}
     H -- Yes --> I{"Enough consecutive stable iterations?"}
     I -- No --> C
     I -- Yes --> J["Show both images for final approval"]
@@ -33,7 +38,7 @@ flowchart TD
     H -- No --> L["Limit correction step"]
     L --> O{"Within cumulative safety limit?"}
     O -- No --> R
-    O -- Yes --> M["Require operator review of detected holes and correction"]
+    O -- Yes --> M["Review correction, or apply automatically in explicit full-auto mode"]
     M -- Retry --> C
     M -- Abort --> R
     M -- Approve --> N["Recheck printer state; apply correction"]
@@ -41,11 +46,11 @@ flowchart TD
 ```
 
 Detection failures and frame disagreement pause the run; other errors and
-iteration or motion-limit exhaustion attempt to restore the original offsets.
-If restoration fails, the journal remains for recovery. Every correction
-requires review with the current experimental detector, even when
-`allow_unverified_motion` is enabled. A stable result also requires final
-approval; neither review proves the calibration or detection is accurate.
+iteration or motion-limit exhaustion attempt to restore the original offsets
+and T0 control point. If restoration fails, the journal remains for recovery.
+The default mode requires review of each detected correction. Full-auto is a
+separate explicit opt-in; a stable result always requires final approval.
+Neither review proves the calibration or detection is accurate.
 
 ```mermaid
 flowchart TD
@@ -74,9 +79,12 @@ The regular installer links `uboe_vaoc.py` into Moonraker. The repository must
 remain at that location because the component also reads its `tools/` worker
 and `web/` review page. Install OpenCV and NumPy for the interpreter selected
 by `vision_python` (for example, Debian's `python3-opencv` and `python3-numpy`);
-the Moonraker virtualenv does not itself need OpenCV. Include
-[`config/uboe_vaoc.cfg`](../config/uboe_vaoc.cfg) in the Klipper configuration after the RatOS VAOC macros,
-then restart Klipper and Moonraker after configuring them.
+the Moonraker virtualenv does not itself need OpenCV. The installer links
+[`config/uboe_vaoc.cfg`](../config/uboe_vaoc.cfg) into `~/printer_data/config`
+by default. Set `UBOE_VAOC_CFG_DIR` when running the installer to select a
+different destination; existing customized files are preserved. Add an include
+for the chosen file to the Klipper configuration after the RatOS VAOC macros,
+then restart Klipper and Moonraker when safe after configuring them.
 
 Add a section to Moonraker's configuration, replacing **all** calibration
 placeholders with measured values:
@@ -99,6 +107,7 @@ max_step_mm: 0.5
 max_total_mm: 2
 settle_seconds: 1
 allow_unverified_motion: False
+# full_auto: False  # experimental; requires allow_unverified_motion: True
 # review_url: /server/uboe_vaoc/review
 # snapshot_archive_enabled: True
 # snapshot_archive_backend: local  # local (default) or nextcloud
@@ -157,12 +166,62 @@ the two pixel-displacement-per-mm columns of matrix `S`. Invert `S` to obtain
 use. Measure `pixels_per_mm` independently at the nozzle plane, and use the
 actual visible circular boundary for `outer_diameter_mm`. The detector allows
 outer radii within 15% of the configured size; if the circle is incomplete,
-it can fall back to a red-sock color candidate that always requires review.
+it can fall back to a red-sock color candidate. In the default mode every
+detection-driven move requires review.
 This fallback is not applicable to all sock colors or lighting conditions.
 The detector allows the hole to be off-center by `max_hole_offset_mm`; camera tilt and perspective
 may invalidate a single scale or matrix. Recalibrate after changing the camera,
 resolution, focus, or nozzle height. The saved RatOS `nozzle_sizes` provides
 the expected hole diameter for each tool.
+
+## Assisted camera calibration
+
+Start the regular VAOC session, home T0, and place T0 above the camera. Then open
+`/server/uboe_vaoc/review` or run `UBOE_AUTO_VAOC_CALIBRATE JOG_MM=0.5`.
+
+The review page records T0's origin, positive X and Y displacement, and the
+machine-space pixel scale. If `allow_unverified_motion: False`, the page pauses
+for each axis sample. Mainsail prompt buttons perform the bounded jog and
+capture, then return T0 to the origin and confirm the measured position; no
+console command is needed. On abort or error, the manual mode does not move T0
+automatically; return it to the saved VAOC origin if a jog was in progress. If
+`allow_unverified_motion: True`, the wizard performs bounded positive and
+return X/Y jogs automatically with position, homing, tool-state and idle-printer
+guards, and attempts a guarded return to the origin on failure.
+
+`allow_unverified_motion` defaults to `False`. A single calibration can opt in
+to automatic jogs explicitly with
+`UBOE_AUTO_VAOC_CALIBRATE JOG_MM=0.5 ALLOW_UNVERIFIED_MOTION=True`; this does
+not change the persistent Moonraker configuration. The review page can start
+alignment directly after calibration is accepted. VAOC remains open in align
+mode and must be ended using the normal VAOC controls when safe. Calibration
+previews orient machine +X to the right and +Y upward; the original camera
+snapshots in the archive remain unmodified.
+
+The transform uses the measured machine XY position at each capture, rather
+than assuming the requested jog distance was achieved exactly. Both samples
+must be positive, axis-aligned movements between 0.1 and 1 mm. Calibration
+captures are archived before image recognition.
+
+The proposed `pixel_to_xy` matrix and `pixels_per_mm` value are shown for
+review. Accepting stores them in Moonraker's database and applies them without
+changing `moonraker.conf` or restarting services. A result can be retried or
+aborted before persistence. The wizard does not edit `moonraker.conf`; copy the
+reviewed values into it later if they should become static printer defaults.
+Calibration is machine- and camera-specific, so verify an accepted result with
+known jogs and a nozzles-alignment test before printing.
+
+Use **Discard calibration** on the review page to remove the saved camera
+transform and return to the values in `moonraker.conf`. This does not change
+nozzle offsets or delete archived snapshots. Discard is unavailable while an
+alignment, calibration, or recovery operation is active.
+
+During calibration capture, jog, return, review, and alignment states, the review page
+shows a live feed through Mainsail's same-origin `/webcam/?action=stream` proxy.
+When a stored transform is available, the canvas presents machine +X to the
+right and +Y upward. This transform is display-only; archived and detector
+snapshots remain in their original camera orientation. The live feed is hidden
+outside calibration and alignment steps.
 
 ## Operation and safety
 
@@ -176,14 +235,27 @@ present and keep other clients from moving the printer or changing VAOC state.
 When detection fails, a Mainsail prompt offers Retry or Abort. Before every
 correction, the default configuration asks the operator to verify the two
 detected holes. For final acceptance the review page displays T0 and T1 side
-by side, with the T0 reference crosshair and detected holes marked. Mainsail
+by side, with the camera-center crosshair and detected holes marked. Mainsail
 prompts display the review address as text; open it on the Mainsail host.
 `UBOE_AUTO_VAOC_SHOW` reopens the current prompt. Buttons are also available
 on the review page. Access requires the same Moonraker authorization and
 reverse-proxy access as other Moonraker endpoints.
-After acceptance, the page displays the completed result without action buttons.
+After acceptance, the page displays the completed result and available actions.
 In align mode, VAOC is left open and must be ended using the normal VAOC
 controls when it is safe to do so.
+
+The review page displays the current Klipper VAOC session separately from the
+last automation result. After an abort, it offers a new calibration when VAOC
+is open, the printer is idle, and all axes are homed. Otherwise, check the
+printer state and start normal VAOC when safe before trying again. An abort may
+leave T0 away from the calibration origin; inspect and return it safely before
+starting another run.
+
+When idle, the review page also offers **Start VAOC** or **Quit VAOC** based on
+the live Klipper session state. These controls invoke `UBOE_VAOC_START` or
+`UBOE_VAOC_END` through guarded macros, may move the printer, and require
+confirmation. They are unavailable during automation, recovery, or printing.
+Quitting preserves the prior VAOC completion flag.
 
 To display the review page inside Mainsail's webcam panel, add a webcam in
 Interface Settings → Webcams with service **HTML Iframe**, stream URL
@@ -198,11 +270,15 @@ If omitted, `repeatability_mm` defaults to half of the effective
 `tolerance_mm`. It can be configured or overridden independently, from
 0.0005 mm up to `tolerance_mm`. Determine it from repeatability
 measurements, not just from whether a run passes.
-Convergence requires consecutive measurements strictly below `tolerance_mm`.
+Convergence requires consecutive measurements with each nozzle's camera-center
+error and the relative nozzle error strictly below `tolerance_mm`. T0 is
+rechecked and recentered if necessary after each selection; T1 is likewise
+rechecked and corrected after each selection. T0 centering changes the saved
+XY control point; acceptance retains the new control point and nozzle offsets.
 Corrections are limited to `max_step_mm` each and `max_total_mm` cumulatively.
 Only after explicit acceptance does the start mode end VAOC; align mode leaves
 the existing session open. Abort or an error attempts to restore the original
-saved XY offsets and leave VAOC open. An interrupted or failed restoration
+saved XY offsets and T0 XY control point, and leave VAOC open. An interrupted or failed restoration
 leaves a persistent recovery journal; use the Restore button or
 `UBOE_AUTO_VAOC_ABORT` after Klipper reconnects, and verify offsets and printer
 state before printing. If Klipper or VAOC fails during shutdown, leaving the
@@ -211,7 +287,7 @@ session open cannot be guaranteed.
 Each run can override `max_iterations`, `stable_iterations`, `tolerance_mm`,
 `repeatability_mm`, `max_step_mm`, `max_total_mm`, `settle_seconds`,
 `pixels_per_mm`, `outer_diameter_mm`, `max_hole_offset_mm`, `pixel_to_xy`,
-`image_width`, `image_height`, and `allow_unverified_motion`, for example
+`image_width`, `image_height`, `allow_unverified_motion`, and `full_auto`, for example
 `UBOE_AUTO_VAOC_ALIGN STABLE_ITERATIONS=4 TOLERANCE_MM=0.02`. Alternatively
 POST JSON to `/server/uboe_vaoc/start`, e.g.
 `{"mode":"align","stable_iterations":4,"tolerance_mm":0.02}`; `mode` is
@@ -221,8 +297,17 @@ POST JSON to `/server/uboe_vaoc/start`, e.g.
 Klipper remote methods are `uboe_vaoc_auto_align`, `uboe_vaoc_auto_start`,
 and `uboe_vaoc_action`.
 
-The experimental radial-edge hole detector always requires per-correction
-review, regardless of `allow_unverified_motion`; it has not been validated
-for autonomous corrections. Final approval is also always required.
-It is unsafe until detection and calibration have been validated on the actual
-machine; the vision edge score is not a calibrated confidence measure.
+To opt into full-auto for one run, use
+`UBOE_AUTO_VAOC_ALIGN FULL_AUTO=True ALLOW_UNVERIFIED_MOTION=True` or select
+**Full auto** on the review page with `allow_unverified_motion: True` configured.
+Full-auto skips intermediate correction approvals but retains motion limits,
+repeatability checks, abort/recovery, and final approval. Each detected frame
+must have an outer circle, adequate edge support, and two hole-fit diameter
+estimates within 20% of the configured nozzle size; mismatches or failed
+detections pause for intervention before a correction.
+
+The two fits share a size prior and are not independent measurements; they can
+agree on an incorrect feature or fail to detect a wrong nozzle. The edge score
+is not a calibrated confidence measure. Full-auto has not been physically
+validated for autonomous corrections: supervise it and verify calibration and
+nozzle identity independently before printing.

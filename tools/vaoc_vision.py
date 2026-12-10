@@ -222,10 +222,66 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
         "radius": r,
         "outer": [ox, oy, outer_r],
         "edge_support": hole[0],
+        "nozzle_diameter_candidates_mm": [2 * hole[3] / pixels_per_mm, 2 * r / pixels_per_mm],
         "requires_confirmation": True,
         "width": width,
         "height": height,
     }
+
+
+def detect_calibration_hole(image, pixels_per_mm, nozzle_diameter, search_radius_mm=1.5):
+    height, width = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 8:
+        raise ValueError("Camera image has insufficient contrast")
+    radius = nozzle_diameter * pixels_per_mm / 2
+    center = (width / 2, height / 2)
+    search_radius = search_radius_mm * pixels_per_mm
+    hole = choose_partial_hole(gray, radius, center, search_radius)
+    _, x, y, refined_radius = choose_radial_hole(gray, radius, hole[1:3], center, search_radius)
+    if math.hypot(x - hole[1], y - hole[2]) > radius:
+        raise ValueError("Nozzle hole localization methods disagree")
+    return {
+        "center": [x, y],
+        "radius": refined_radius,
+        "edge_support": hole[0],
+        "requires_confirmation": True,
+        "width": width,
+        "height": height,
+    }
+
+
+def calibration_display_point(pixel_to_xy, reference, point, size=960, scale=70):
+    a, b, c, d = pixel_to_xy
+    dx, dy = point[0] - reference[0], point[1] - reference[1]
+    machine_x = a * dx + b * dy
+    machine_y = c * dx + d * dy
+    return (round(size / 2 + scale * machine_x),
+            round(size / 2 - scale * machine_y))
+
+
+def calibration_preview(image, pixel_to_xy, reference, point, hole_diameter_mm,
+                        outer_diameter_mm, size=960):
+    a, b, c, d = pixel_to_xy
+    scale = min(70, (size - 48) / max(outer_diameter_mm, 1))
+    cx, cy = reference
+    transform = np.array([
+        [scale * a, scale * b, size / 2 - scale * (a * cx + b * cy)],
+        [-scale * c, -scale * d, size / 2 + scale * (c * cx + d * cy)],
+    ], dtype=np.float64)
+    aligned = cv2.warpAffine(
+        image, transform, (size, size), flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=(23, 25, 28),
+    )
+    px, py = calibration_display_point(pixel_to_xy, reference, point, size, scale)
+    radius = max(3, round(hole_diameter_mm * scale / 2))
+    cv2.line(aligned, (size // 2, 0), (size // 2, size - 1), (255, 255, 255), 1)
+    cv2.line(aligned, (0, size // 2), (size - 1, size // 2), (255, 255, 255), 1)
+    cv2.circle(aligned, (px, py), radius, (0, 255, 0), 2)
+    ok, encoded = cv2.imencode(".jpg", aligned, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise ValueError("Could not encode axis-aligned calibration preview")
+    return base64.b64encode(encoded).decode("ascii")
 
 
 def preview(image, detection=None, target=None, crop_half=None):
@@ -242,9 +298,10 @@ def preview(image, detection=None, target=None, crop_half=None):
     if detection:
         center = (round((detection["center"][0] - x0) * scale),
                   round((detection["center"][1] - y0) * scale))
-        outer = detection["outer"]
-        cv2.circle(preview_image, (round((outer[0] - x0) * scale), round((outer[1] - y0) * scale)),
-                   round(outer[2] * scale), (0, 180, 255), 2)
+        outer = detection.get("outer")
+        if outer is not None:
+            cv2.circle(preview_image, (round((outer[0] - x0) * scale), round((outer[1] - y0) * scale)),
+                       round(outer[2] * scale), (0, 180, 255), 2)
         cv2.circle(preview_image, center, max(2, round(detection["radius"] * scale)),
                    (0, 255, 0), 2)
     if target:
@@ -267,6 +324,23 @@ def main():
         except ValueError as exc:
             result = {"error": str(exc)}
         result["preview"] = preview(image, result if "center" in result else None)
+    elif request["operation"] == "calibration_detect":
+        try:
+            result = detect_calibration_hole(
+                image, request["pixels_per_mm"], request["nozzle_diameter"],
+                request.get("search_radius_mm", 1.5),
+            )
+        except ValueError as exc:
+            result = {"error": str(exc)}
+        result["preview"] = preview(
+            image, result if "center" in result else None,
+            target=(image.shape[1] / 2, image.shape[0] / 2),
+        )
+    elif request["operation"] == "calibration_preview":
+        result = {"preview": calibration_preview(
+            image, request["pixel_to_xy"], request["reference"], request["point"],
+            request["hole_diameter_mm"], request["outer_diameter_mm"],
+        )}
     elif request["operation"] == "preview":
         result = {"preview": preview(image, request.get("detection"), request.get("target"),
                                      request.get("crop_half"))}
