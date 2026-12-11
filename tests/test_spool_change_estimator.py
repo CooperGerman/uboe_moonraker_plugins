@@ -16,11 +16,14 @@ common.JobEvent = str
 metadata = types.ModuleType("plugin_test.components.uboe_metadata")
 metadata.ExtrusionPoints = object
 metadata.EXTRUSION_POINTS_REF_FIELD = "extrusion_sample_points_ref"
+libs = types.ModuleType("plugin_test.uboe_libs")
+libs.__path__ = [str(ROOT / "uboe_libs")]
 sys.modules.update({
 	"plugin_test": package,
 	"plugin_test.components": components,
 	"plugin_test.common": common,
 	"plugin_test.components.uboe_metadata": metadata,
+	"plugin_test.uboe_libs": libs,
 })
 
 

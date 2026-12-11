@@ -14,6 +14,7 @@ from urllib.parse import urlsplit
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from ..common import RequestType
+from ..uboe_libs.console import log_to_console
 from .uboe_vaoc_archive import SnapshotArchive
 
 if TYPE_CHECKING:
@@ -1398,18 +1399,23 @@ class UboeVaoc:
                     # Report the converged result to the console before asking
                     # the operator (or proceeding automatically).
                     stats = self.current_run_stats()
-                    self.server.send_event(
-                        "server:gcode_response",
-                        f"// UBOE full-auto VAOC converged after {stats['iterations']} iterations: "
-                        f"XY residual {residual:.4f} mm; "
-                        f"T0 camera error {reference_error:.4f} mm; "
-                        f"T1 camera error {t1_error:.4f} mm; "
-                        f"corrections {stats['corrections_applied']}, "
-                        f"centering moves {stats['centering_moves']}, "
-                        f"fallbacks {stats['fallbacks_accepted'] + stats['fallbacks_approved_by_operator']}, "
-                        f"recaptures {stats['ring_recaptures']}, "
-                        f"auto-retries {stats['auto_retries']}. "
-                        f"Review snapshots: {self.review_url}")
+                    await log_to_console(
+                        self.klippy,
+                        "\n".join([
+                            f"Full-auto VAOC converged after {stats['iterations']} iterations.",
+                            f"XY residual {residual:.4f} mm; "
+                            f"T0 camera error {reference_error:.4f} mm; "
+                            f"T1 camera error {t1_error:.4f} mm.",
+                            f"Corrections {stats['corrections_applied']}, "
+                            f"centering moves {stats['centering_moves']}, "
+                            f"fallbacks {stats['fallbacks_accepted'] + stats['fallbacks_approved_by_operator']}, "
+                            f"recaptures {stats['ring_recaptures']}, "
+                            f"auto-retries {stats['auto_retries']}.",
+                            f"Review snapshots: {self.review_url}",
+                        ]),
+                        severity="success",
+                        reason="End of calibration",
+                    )
                     if not options["final_confirmation"]:
                         choice = "accept"
                     else:

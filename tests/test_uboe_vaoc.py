@@ -34,6 +34,17 @@ spec.loader.exec_module(module)
 from vaoc_test.components.uboe_vaoc_archive import ArchiveError
 
 
+libs = types.ModuleType("vaoc_test.uboe_libs")
+libs.__path__ = [str(ROOT / "uboe_libs")]
+sys.modules["vaoc_test.uboe_libs"] = libs
+console_spec = importlib.util.spec_from_file_location(
+    "vaoc_test.uboe_libs.console", ROOT / "uboe_libs" / "console.py"
+)
+console_lib = importlib.util.module_from_spec(console_spec)
+sys.modules[console_spec.name] = console_lib
+console_spec.loader.exec_module(console_lib)
+
+
 DEFAULTS = {
     "max_iterations": 4, "stable_iterations": 2, "tolerance_mm": 0.03,
     "repeatability_mm": None,
@@ -946,8 +957,9 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         await task
         self.assertNotEqual(self.component.status["state"], "awaiting_confirmation")
         # The result was still reported to the console and review page.
-        events = [str(call.args) for call in self.component.server.send_event.call_args_list]
-        self.assertTrue(any("converged after" in event for event in events))
+        commands = [call.args[0] for call in self.component.klippy.run_gcode.call_args_list]
+        self.assertTrue(any("converged after" in command and "M118" in command
+                            for command in commands))
         self.assertTrue(self.component.status.get("images"))
 
     async def test_full_auto_with_final_confirmation_prompts_by_default(self):
@@ -1718,6 +1730,35 @@ class StateActionTableTests(unittest.TestCase):
     def test_unknown_state_permits_no_action(self):
         self.assertEqual(module.allowed_actions("idle"), set())
         self.assertEqual(module.allowed_actions("nonexistent"), set())
+
+
+class ConsoleLibTests(unittest.IsolatedAsyncioTestCase):
+    async def test_console_message_styles_and_line_breaks(self):
+        klippy = Mock()
+        klippy.run_gcode = AsyncMock()
+        await console_lib.log_to_console(klippy, "line one\nline two", "warning",
+                                         reason="End of calibration")
+        klippy.run_gcode.assert_awaited_once()
+        command = klippy.run_gcode.await_args.args[0]
+        self.assertTrue(command.startswith("M118 "))
+        self.assertIn("<br>", command)          # newlines become <br> in console
+        self.assertIn("#fbbf24", command)       # warning color
+        self.assertIn("End of calibration", command)
+
+    async def test_popup_routes_through_dialog_macro(self):
+        klippy = Mock()
+        klippy.run_gcode = AsyncMock()
+        await console_lib.log_to_console(klippy, "first\nsecond", "error",
+                                         reason="Pre-Print Checks", popup=True)
+        command = klippy.run_gcode.await_args.args[0]
+        self.assertIn('_UBOE_DIALOG MSG="first\\nsecond" REASON="Pre-Print Checks"',
+                      command)
+
+    async def test_run_gcode_failure_is_swallowed(self):
+        klippy = Mock()
+        klippy.run_gcode = AsyncMock(side_effect=RuntimeError("klippy down"))
+        await console_lib.log_to_console(klippy, "hello", "info")
+        klippy.run_gcode.assert_awaited_once()
 
 
 if __name__ == "__main__":

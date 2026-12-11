@@ -46,6 +46,20 @@ for f in "${SCRIPT_DIR}"/*.py ; do
 	fi
 done
 
+# Link the shared uboe_libs package (as a whole folder) so plugins can
+# import helpers via `from ..uboe_libs.<module> import ...`.
+if [ -d "${SCRIPT_DIR}/uboe_libs" ]; then
+	rm -rf "${MOONRAKER_DIR}/components/uboe_libs"
+	ln -sfn "${SCRIPT_DIR}/uboe_libs" "${MOONRAKER_DIR}/components/uboe_libs"
+	echo "Linked: uboe_libs/"
+	rm -rf "${MOONRAKER_DIR}/components/__pycache__/uboe_libs."*
+	exclude_entry="moonraker/components/uboe_libs"
+	if ! grep -qF "${exclude_entry}" "${HOME}/moonraker/.git/info/exclude"; then
+		echo "${exclude_entry}" >> "${HOME}/moonraker/.git/info/exclude"
+		echo "Added to git exclude: ${exclude_entry}"
+	fi
+fi
+
 # Link VAOC Klipper macros at the configured destination.
 # Regular files are preserved only when they differ from the repository source.
 if [ -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg" ]; then

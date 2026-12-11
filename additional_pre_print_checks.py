@@ -18,6 +18,8 @@ from ..components.uboe_metadata import (
 	ExtrusionPoints,
 )
 
+from ..uboe_libs.console import log_to_console
+
 if TYPE_CHECKING:
 	from ..components.spoolman import SpoolManager
 	from ..components.mmu_server import MmuServer
@@ -441,52 +443,15 @@ class AdditionalPrePrintChecks:
 
 	async def _log_to_console(self, msg: str, severity: str = "info", reason: str = "Pre-Print Checks", popup=False) -> None:
 		"""
-		Send message to Klipper console with appropriate severity
-		(heavily inspired by ratos see console_echo in ratos.py)
+		Send message to Klipper console with appropriate severity.
+		Delegates to the shared uboe_libs console helper.
+
 		Args:
 			msg: Message to log
-			severity: 'error', 'warning', or 'info'
+			severity: 'info', 'success', 'warning', 'alert', 'error' or 'debug'
+		popup: Show a _UBOE_DIALOG action:prompt instead of a console line
 		"""
-		color = "white"
-		opacity = 1.0
-		if severity == 'info': color = "#38bdf8"
-		if severity == 'success': color = "#a3e635"
-		if severity == 'warning': color = "#fbbf24"
-		if severity == 'alert': color = "#f87171"
-		if severity == 'error': color = "#f87171"
-		if severity == 'debug': color = "#38bdf8"
-		if severity == 'debug': opacity = 0.7
-
-		if not popup:
-			msg = msg.split("\n")
-			msg = "<br>".join(msg)
-
-		if (severity == 'error' or severity == 'alert'):
-			logging.error(reason + ": " + msg)
-		if (severity == 'warning'):
-			logging.warning(reason + ": " + msg)
-		if (severity == 'info'):
-			logging.info(reason + ": " + msg)
-		if (severity == 'debug'):
-			logging.debug(reason + ": " + msg)
-
-		if reason :
-			_title = '<p style="font-weight: bold; margin:0; opacity:' + str(opacity) + '; color:' + color + '">' + reason + '</p>'
-		else :
-			_title = ''
-		if msg:
-			_msg = '<p style="margin:0; opacity:' + str(opacity) + '; color:' + color + '">' + msg + '</p>'
-		else:
-			_msg = ''
-
-		try:
-			msg = msg.replace("\n", "\\n")
-			if popup :
-				await self.klippy_apis.run_gcode('_UBOE_DIALOG MSG="%s" REASON="%s"' % (msg, reason))
-			else :
-				await self.klippy_apis.run_gcode(f"M118 <div>{_title}{_msg}</div>")
-		except Exception as e:
-			logging.error(f"Failed to send message to console: {e}")
+		await log_to_console(self.klippy_apis, msg, severity, reason, popup=popup)
 
 	def estimate_runouts(self,
 		current_remaining_g: float,
