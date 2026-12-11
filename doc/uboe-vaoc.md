@@ -45,7 +45,9 @@ flowchart TD
     N --> C
 ```
 
-Detection failures and frame disagreement pause the run; other errors and
+Detection failures and frame disagreement pause the run in the default mode; in
+full-auto they are retried automatically up to three times before intervention.
+Other errors and
 iteration or motion-limit exhaustion attempt to restore the original offsets
 and T0 control point. If restoration fails, the journal remains for recovery.
 The default mode requires review of each detected correction. Full-auto is a
@@ -179,8 +181,9 @@ use. Measure `pixels_per_mm` independently at the nozzle plane, and use the
 actual visible circular boundary for `outer_diameter_mm`. The detector allows
 outer radii within 15% of the configured size; if the circle is incomplete,
 it can fall back to a targeted circle search or a saturated-color candidate
-independent of hue. Each snapshot using a fallback requires operator approval,
-including in full-auto mode. Low
+independent of hue. Each snapshot using a fallback requires operator approval
+in the default mode; full-auto mode accepts validated fallback detections
+automatically and reports the method in its status. Low
 saturation socks and poor lighting may not work with the color fallback; the
 edge-based circle search still applies. Multiple plausible candidates are
 rejected. Sock color does not determine nozzle size: the saved `nozzle_sizes`
@@ -346,14 +349,16 @@ and `uboe_vaoc_action`.
 To opt into full-auto for one run, use
 `UBOE_AUTO_VAOC_ALIGN FULL_AUTO=True ALLOW_UNVERIFIED_MOTION=True` or select
 **Full auto** on the review page with `allow_unverified_motion: True` configured.
-Full-auto skips intermediate correction approvals but retains motion limits,
-repeatability checks, abort/recovery, and final approval. Each detected frame
+Full-auto converges without intermediate operator prompts: it accepts validated
+fallback detections automatically, retries transient detection failures up to
+three times on its own, and only breaks to operator intervention when retries
+are exhausted. It retains motion limits, repeatability checks, abort/recovery,
+and the mandatory final approval. Each detected frame
 must have an outer circle, adequate edge support, and two hole-fit diameter
-estimates within 20% of the configured nozzle size; mismatches or failed
-detections pause for intervention before a correction. A size mismatch reports
-the tool, configured diameter, both estimates and the permitted range.
-Targeted-circle and saturated-color fallback images require individual operator approval in both
-modes; full-auto still enforces the hole and size checks, repeatability, and
+estimates within 20% of the configured nozzle size; sustained mismatches or
+failed detections pause for intervention before a correction. A size mismatch
+reports the tool, configured diameter, both estimates and the permitted range.
+Full-auto still enforces the hole and size checks, repeatability, and
 final approval. These fallbacks have not been validated for autonomous motion.
 
 The two fits share a size prior and are not independent measurements; they can

@@ -25,6 +25,11 @@ class AlignmentError(Exception):
     pass
 
 
+# Number of automatic retries for transient detection failures in full-auto
+# mode before the run breaks out to operator intervention.
+FULL_AUTO_DETECTION_RETRIES = 3
+
+
 # Single source of truth for actions accepted per automation state. The API,
 # remote methods and prompts all consult this table so they cannot drift apart.
 STATE_ACTIONS: dict[str, set[str]] = {
@@ -1005,9 +1010,9 @@ class UboeVaoc:
                 "max_hole_offset_mm": options["max_hole_offset_mm"],
             })
             if "error" in result:
-                if result.get("error_code") == "outer_not_found" and ring_recaptures < 2:
+                if result.get("error_code") == "outer_not_found" and ring_recaptures < 3:
                     ring_recaptures += 1
-                    self.set_status("running", f"T{tool} outer ring not found; recapturing ({ring_recaptures}/2).",
+                    self.set_status("running", f"T{tool} outer ring not found; recapturing ({ring_recaptures}/3).",
                                     images={})
                     await asyncio.sleep(0.25)
                     continue
@@ -1029,23 +1034,31 @@ class UboeVaoc:
                 preview = result.get("preview")
                 if not preview:
                     raise DetectionError(f"T{tool}: Fallback detection has no review image")
-                self.check_abort()
-                self.set_status("awaiting_fallback_confirmation",
-                                f"Review T{tool} fallback detection, snapshot {sample} of 3.",
-                                tool=f"T{tool}", images={f"T{tool}": preview})
-                choice = await self.decision.get()
-                if choice == "abort":
-                    raise AbortRequested()
-                self.action_pending = False
-                self.set_status("running", f"Checking T{tool} fallback detection.")
-                self.check_abort()
-                current = await self.check_active(tool)
-                if (current["gcode_move"]["gcode_position"] != position
-                        or current["save_variables"]["variables"] != variables):
-                    raise AlignmentError("Printer position or saved variables changed during fallback review")
-                self.check_abort()
-                if choice == "retry":
-                    continue
+                if options["full_auto"]:
+                    # True full-auto trusts validated fallback detections and keeps
+                    # converging without pausing for operator review.
+                    self.set_status(
+                        "running",
+                        f"T{tool} fallback detection accepted automatically "
+                        f"(method: {result.get('outer_method')}, snapshot {sample} of 3).")
+                else:
+                    self.check_abort()
+                    self.set_status("awaiting_fallback_confirmation",
+                                    f"Review T{tool} fallback detection, snapshot {sample} of 3.",
+                                    tool=f"T{tool}", images={f"T{tool}": preview})
+                    choice = await self.decision.get()
+                    if choice == "abort":
+                        raise AbortRequested()
+                    self.action_pending = False
+                    self.set_status("running", f"Checking T{tool} fallback detection.")
+                    self.check_abort()
+                    current = await self.check_active(tool)
+                    if (current["gcode_move"]["gcode_position"] != position
+                            or current["save_variables"]["variables"] != variables):
+                        raise AlignmentError("Printer position or saved variables changed during fallback review")
+                    self.check_abort()
+                    if choice == "retry":
+                        continue
             captures.append((image, result))
             sample += 1
         try:
@@ -1147,6 +1160,7 @@ class UboeVaoc:
             total = 0.0
             iteration = 0
             centering_attempts = 0
+            detection_failures = 0
             while iteration < options["max_iterations"]:
                 self.check_abort()
                 self.set_status("running", "Measuring both nozzles", iteration=iteration + 1,
@@ -1213,6 +1227,29 @@ class UboeVaoc:
                     image1, t1, status1 = await self.capture(1, options)
                     self.check_abort()
                 except DetectionError as exc:
+                    if options["full_auto"]:
+                        # True full-auto retries transient detection failures itself;
+                        # only a sustained failure breaks out to the operator.
+                        detection_failures += 1
+                        if detection_failures <= FULL_AUTO_DETECTION_RETRIES:
+                            self.set_status(
+                                "running",
+                                f"{exc} Retrying automatically "
+                                f"({detection_failures}/{FULL_AUTO_DETECTION_RETRIES}).")
+                            await asyncio.sleep(0.25)
+                            continue
+                        self.status["images"] = {}
+                        self.set_status(
+                            "intervention",
+                            f"{exc} Full-auto exhausted its {FULL_AUTO_DETECTION_RETRIES} automatic retries; "
+                            "operator review required.")
+                        if await self.decision.get() == "abort":
+                            await self.restore()
+                            self.set_status("aborted", "Journaled values restored. VAOC was left open.")
+                            return
+                        self.action_pending = False
+                        stable = 0
+                        continue
                     self.set_status("intervention", str(exc), tool=None)
                     if await self.decision.get() == "abort":
                         await self.restore()
@@ -1221,6 +1258,7 @@ class UboeVaoc:
                     self.action_pending = False
                     stable = 0
                     continue
+                detection_failures = 0
                 keys = ("idex_xcontrolpoint", "idex_ycontrolpoint", "idex_zcontrolpoint",
                         "idex_xoffset", "idex_yoffset")
                 if any(status0["save_variables"]["variables"][key] !=

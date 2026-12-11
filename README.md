@@ -18,7 +18,9 @@ before enabling a component.
 | [Automatic VAOC](doc/uboe-vaoc.md) | Experimental, operator-reviewed RatOS nozzle alignment with snapshot archiving. |
 
 **Automatic VAOC is experimental:** the default requires operator review for
-each correction; explicitly enabled full-auto skips intermediate reviews. Final
+each correction; explicitly enabled full-auto converges autonomously, retrying
+transient detection failures itself, but still demands final approval and
+breaks to the operator when retries are exhausted. Final
 approval is always required. It is not validated for unattended printer motion.
 
 ## Installation and setup
