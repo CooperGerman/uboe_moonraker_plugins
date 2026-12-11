@@ -132,7 +132,7 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
         "max_iterations", "stable_iterations", "tolerance_mm", "repeatability_mm", "max_step_mm",
         "max_total_mm", "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
         "pixel_to_xy", "image_width", "image_height", "allow_unverified_motion",
-        "max_hole_offset_mm", "full_auto",
+        "max_hole_offset_mm", "full_auto", "final_confirmation",
     }
     unknown = set(overrides) - allowed
     if unknown:
@@ -152,6 +152,14 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     if full_auto and not value:
         raise AlignmentError("full_auto requires allow_unverified_motion: True")
     result["full_auto"] = full_auto
+    final_confirmation = result.get("final_confirmation", True)
+    if isinstance(final_confirmation, str) and final_confirmation.lower() in ("true", "false"):
+        final_confirmation = final_confirmation.lower() == "true"
+    if not isinstance(final_confirmation, bool):
+        raise AlignmentError("final_confirmation must be true or false")
+    if not final_confirmation and not full_auto:
+        raise AlignmentError("disabling final_confirmation requires full_auto: True")
+    result["final_confirmation"] = final_confirmation
     for key in ("max_iterations", "stable_iterations", "image_width", "image_height"):
         value = result[key]
         if isinstance(value, bool) or int(value) != float(value):
@@ -255,7 +263,8 @@ class UboeVaoc:
                 if not credentials_path:
                     raise config.error("snapshot_archive_credentials is required for the Nextcloud backend")
                 credentials = pathlib.Path(credentials_path)
-            self.archive = SnapshotArchive(directory, credentials)
+            self.archive = SnapshotArchive(directory, credentials,
+                                           config.getboolean("snapshot_archive_prune_uploaded", True))
         self.defaults = {
             "max_iterations": config.getint("max_iterations", 10),
             "stable_iterations": config.getint("stable_iterations", 3),
@@ -272,6 +281,7 @@ class UboeVaoc:
             "image_height": config.getint("image_height", 0),
             "allow_unverified_motion": config.getboolean("allow_unverified_motion", False),
             "full_auto": config.getboolean("full_auto", False),
+            "final_confirmation": config.getboolean("final_confirmation", True),
         }
         self.config_defaults = dict(self.defaults)
         self.status: dict[str, Any] = {"state": "idle", "message": ""}
@@ -368,7 +378,8 @@ class UboeVaoc:
                            "repeatability_mm", "max_step_mm", "max_total_mm",
                            "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
                            "max_hole_offset_mm", "pixel_to_xy", "image_width",
-                           "image_height", "allow_unverified_motion", "full_auto")}
+                           "image_height", "allow_unverified_motion", "full_auto",
+                           "final_confirmation")}
 
     @staticmethod
     def annotation_detection(result: dict[str, Any]) -> dict[str, Any]:
@@ -1384,9 +1395,27 @@ class UboeVaoc:
                             "outer_diameter_mm": options["outer_diameter_mm"],
                         })
                         previews[f"T{tool}"] = result["preview"]
-                    self.set_status("awaiting_confirmation", "Review the nozzles before accepting.",
-                                    images=previews)
-                    choice = await self.decision.get()
+                    # Report the converged result to the console before asking
+                    # the operator (or proceeding automatically).
+                    stats = self.current_run_stats()
+                    self.server.send_event(
+                        "server:gcode_response",
+                        f"// UBOE full-auto VAOC converged after {stats['iterations']} iterations: "
+                        f"XY residual {residual:.4f} mm; "
+                        f"T0 camera error {reference_error:.4f} mm; "
+                        f"T1 camera error {t1_error:.4f} mm; "
+                        f"corrections {stats['corrections_applied']}, "
+                        f"centering moves {stats['centering_moves']}, "
+                        f"fallbacks {stats['fallbacks_accepted'] + stats['fallbacks_approved_by_operator']}, "
+                        f"recaptures {stats['ring_recaptures']}, "
+                        f"auto-retries {stats['auto_retries']}. "
+                        f"Review snapshots: {self.review_url}")
+                    if not options["final_confirmation"]:
+                        choice = "accept"
+                    else:
+                        self.set_status("awaiting_confirmation", "Review the nozzles before accepting.",
+                                        images=previews)
+                        choice = await self.decision.get()
                     if choice == "abort":
                         await self.restore()
                         self.set_status("aborted", "Journaled values restored. VAOC was left open.")
@@ -1411,7 +1440,8 @@ class UboeVaoc:
                         await self.database.delete_item("uboe_vaoc", "pending")
                         self.original = None
                         self.set_status("completed", "Alignment accepted.",
-                                        run_stats=dict(self.current_run_stats()))
+                                        run_stats=dict(self.current_run_stats()),
+                                        images=previews)
                         return
                     stable = 0
                     self.action_pending = False

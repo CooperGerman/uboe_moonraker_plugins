@@ -352,6 +352,37 @@ class ArchiveTests(unittest.TestCase):
                 archive._sync(archive._pending_records())
             self.assertEqual(archive._pending_records(), [])
             self.assertEqual(len(remote), 2)
+            # Verified uploads are pruned locally by default.
+            self.assertEqual(list((root / "spool").iterdir()), [])
+
+    def test_uploaded_records_are_kept_when_pruning_is_disabled(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = pathlib.Path(temporary)
+            credentials = root / "credentials.json"
+            credentials.write_text(json.dumps({
+                "share_url": "https://example.test/s/exampletoken",
+                "share_password": "",
+            }))
+            credentials.chmod(0o600)
+            archive = module.SnapshotArchive(root / "spool", credentials, prune_uploaded=False)
+            archive._store(b"\xff\xd8\xfftest", {"tool": "T0"})
+            remote = {}
+
+            def open_request(request, timeout):
+                name = request.full_url.rsplit("/", 1)[-1]
+                if request.get_method() == "PUT":
+                    remote[name] = request.data
+                    return io.BytesIO()
+                return io.BytesIO(remote[name])
+
+            opener = Mock()
+            opener.open.side_effect = open_request
+            with patch("urllib.request.build_opener", return_value=opener):
+                archive._sync(archive._pending_records())
+            self.assertEqual(archive._pending_records(), [])
+            kept = list((root / "spool").iterdir())
+            self.assertEqual(len(kept), 1)
+            self.assertTrue((kept[0] / "uploaded").exists())
 
     def test_insecure_credentials_do_not_upload(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -897,6 +928,40 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         await self.component.action("abort")
         await task
         self.assertEqual(self.component.status["state"], "aborted")
+
+    def test_full_auto_rejects_disabled_final_confirmation_without_full_auto(self):
+        with self.assertRaisesRegex(module.AlignmentError, "final_confirmation"):
+            module.parse_settings(DEFAULTS, {"final_confirmation": False})
+
+    async def test_full_auto_with_final_confirmation_skips_final_prompt(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(1)),
+        ] * 3)
+        options = module.parse_settings(DEFAULTS, {
+            "full_auto": True, "allow_unverified_motion": True, "final_confirmation": False,
+        })
+        task = asyncio.create_task(self.component.run("align", options))
+        await self.wait_for("completed")
+        await task
+        self.assertNotEqual(self.component.status["state"], "awaiting_confirmation")
+        # The result was still reported to the console and review page.
+        events = [str(call.args) for call in self.component.server.send_event.call_args_list]
+        self.assertTrue(any("converged after" in event for event in events))
+        self.assertTrue(self.component.status.get("images"))
+
+    async def test_full_auto_with_final_confirmation_prompts_by_default(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(1)),
+        ] * 3)
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        task = asyncio.create_task(self.component.run("align", options))
+        await self.wait_for("awaiting_confirmation")
+        self.assertEqual(self.component.status["state"], "awaiting_confirmation")
+        await self.component.action("accept")
+        await task
+        self.assertEqual(self.component.status["state"], "completed")
 
     async def test_full_auto_retries_detection_failures_then_breaks_to_intervention(self):
         good = ("image", {"center": [480, 400], "radius": 20,

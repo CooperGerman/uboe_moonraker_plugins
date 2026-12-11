@@ -127,6 +127,7 @@ allow_unverified_motion: False
 # snapshot_archive_backend: local  # local (default) or nextcloud
 # snapshot_archive_dir: ~/printer_data/uboe_vaoc_snapshots
 # snapshot_archive_credentials: ~/.config/uboe-vaoc/nextcloud.json  # Nextcloud only
+# snapshot_archive_prune_uploaded: True  # Nextcloud only: delete local copies after verified upload
 ```
 
 ## Snapshot archive
@@ -283,7 +284,14 @@ closed outside a VAOC session.
 
 Home all axes, make the VAOC area safe, and ensure the printer is idle and T0
 is the RatOS default tool. Invoke `UBOE_AUTO_VAOC_ALIGN` for an already active
-VAOC session, or `UBOE_AUTO_VAOC_START` to start one. These macros schedule
+VAOC session, or `UBOE_AUTO_VAOC_START` to start one. `UBOE_FULL_AUTO_VAOC
+[FINAL_CONFIRMATION=True] [tuning options...]` is a convenience macro that
+runs full-auto alignment in an existing session with
+`ALLOW_UNVERIFIED_MOTION=True`; with `FINAL_CONFIRMATION=True` (the default)
+it converges, prints a result summary to the console with pointers to the
+review-page snapshots, and raises a Mainsail prompt for the final accept;
+`FINAL_CONFIRMATION=False` skips even the final prompt (fully unattended,
+experimental). These macros schedule
 asynchronous work: they **do not wait** for completion and must not be used
 inline in a print expecting a blocking calibration. The operator must remain
 present and keep other clients from moving the printer or changing VAOC state.
