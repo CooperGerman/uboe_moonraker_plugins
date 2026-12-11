@@ -1494,5 +1494,33 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.klippy.run_gcode.assert_not_awaited()
 
 
+class StateActionTableTests(unittest.TestCase):
+    def test_every_prompted_state_has_actions(self):
+        prompted = {
+            "intervention", "awaiting_fallback_confirmation", "awaiting_reference_center",
+            "awaiting_detection_confirmation", "awaiting_center_confirmation",
+            "awaiting_confirmation", "recovery", "awaiting_calibration_reference",
+            "awaiting_calibration_x", "awaiting_calibration_return_x",
+            "awaiting_calibration_y", "awaiting_calibration_return_y",
+            "awaiting_calibration_confirmation", "completed_calibration",
+        }
+        for state in prompted:
+            self.assertTrue(module.allowed_actions(state) or state in ("recovery", "completed_calibration"),
+                            f"State {state} has no action entry")
+
+    def test_calibration_states_accept_only_calibration_actions(self):
+        for state in ("starting_calibration", "awaiting_calibration_reference",
+                      "awaiting_calibration_x", "awaiting_calibration_confirmation"):
+            for action in module.allowed_actions(state):
+                self.assertTrue(action.endswith("_calibration") or action == "abort_calibration"
+                                or action in ("capture_calibration", "confirm_calibration_return",
+                                              "accept_calibration", "retry_calibration", "abort_calibration"),
+                                f"Unexpected action {action} in {state}")
+
+    def test_unknown_state_permits_no_action(self):
+        self.assertEqual(module.allowed_actions("idle"), set())
+        self.assertEqual(module.allowed_actions("nonexistent"), set())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,32 @@ class AlignmentError(Exception):
     pass
 
 
+# Single source of truth for actions accepted per automation state. The API,
+# remote methods and prompts all consult this table so they cannot drift apart.
+STATE_ACTIONS: dict[str, set[str]] = {
+    "starting": {"abort"},
+    "running": {"abort"},
+    "starting_calibration": {"abort_calibration"},
+    "awaiting_calibration_reference": {"capture_calibration", "abort_calibration"},
+    "awaiting_calibration_x": {"capture_calibration", "abort_calibration"},
+    "awaiting_calibration_return_x": {"confirm_calibration_return", "abort_calibration"},
+    "awaiting_calibration_y": {"capture_calibration", "abort_calibration"},
+    "awaiting_calibration_return_y": {"confirm_calibration_return", "abort_calibration"},
+    "awaiting_calibration_confirmation": {"accept_calibration", "retry_calibration", "abort_calibration"},
+    "intervention": {"retry", "abort"},
+    "awaiting_fallback_confirmation": {"approve", "retry", "abort"},
+    "awaiting_reference_center": {"approve", "retry", "abort"},
+    "awaiting_detection_confirmation": {"approve", "retry", "abort"},
+    "awaiting_center_confirmation": {"approve", "retry", "abort"},
+    "awaiting_confirmation": {"accept", "retry", "abort"},
+}
+
+
+def allowed_actions(state: str) -> set[str]:
+    """Return the actions permitted in the given automation state."""
+    return STATE_ACTIONS.get(state, set())
+
+
 def camera_center_offset(center: list[float], options: dict[str, Any]) -> tuple[float, float]:
     dx = float(center[0]) - options["image_width"] / 2
     dy = float(center[1]) - options["image_height"] / 2
@@ -507,22 +533,8 @@ class UboeVaoc:
             finally:
                 self.action_pending = False
             return
-        if self.status["state"] in (
-                "starting_calibration", "awaiting_calibration_reference",
-                "awaiting_calibration_x", "awaiting_calibration_return_x",
-                "awaiting_calibration_y", "awaiting_calibration_return_y",
-                "awaiting_calibration_confirmation"):
-            calibration_actions = {
-                "starting_calibration": {"abort_calibration"},
-                "awaiting_calibration_reference": {"capture_calibration", "abort_calibration"},
-                "awaiting_calibration_x": {"capture_calibration", "abort_calibration"},
-                "awaiting_calibration_return_x": {"confirm_calibration_return", "abort_calibration"},
-                "awaiting_calibration_y": {"capture_calibration", "abort_calibration"},
-                "awaiting_calibration_return_y": {"confirm_calibration_return", "abort_calibration"},
-                "awaiting_calibration_confirmation": {
-                    "accept_calibration", "retry_calibration", "abort_calibration"},
-            }
-            if action not in calibration_actions.get(self.status["state"], set()) or self.action_pending:
+        if self.status["state"].startswith(("starting_calibration", "awaiting_calibration")):
+            if action not in allowed_actions(self.status["state"]) or self.action_pending:
                 raise self.server.error("Action is not valid for the current calibration state", 409)
             self.action_pending = True
             queue_action = {
@@ -548,23 +560,7 @@ class UboeVaoc:
             finally:
                 self.action_pending = False
             return
-        allowed = {
-            "starting": {"abort"},
-            "running": {"abort"},
-            "awaiting_calibration_reference": {"capture_calibration", "abort_calibration"},
-            "awaiting_calibration_x": {"capture_calibration", "abort_calibration"},
-            "awaiting_calibration_return_x": {"confirm_calibration_return", "abort_calibration"},
-            "awaiting_calibration_y": {"capture_calibration", "abort_calibration"},
-            "awaiting_calibration_return_y": {"confirm_calibration_return", "abort_calibration"},
-            "awaiting_calibration_confirmation": {"accept_calibration", "retry_calibration", "abort_calibration"},
-            "intervention": {"retry", "abort"},
-            "awaiting_fallback_confirmation": {"approve", "retry", "abort"},
-            "awaiting_reference_center": {"approve", "retry", "abort"},
-            "awaiting_detection_confirmation": {"approve", "retry", "abort"},
-            "awaiting_center_confirmation": {"approve", "retry", "abort"},
-            "awaiting_confirmation": {"accept", "retry", "abort"},
-        }
-        if action not in allowed.get(self.status["state"], set()) or self.action_pending:
+        if action not in allowed_actions(self.status["state"]) or self.action_pending:
             raise self.server.error("Action is not valid for the current VAOC state", 409)
         self.action_pending = True
         self.decision.put_nowait(action)
