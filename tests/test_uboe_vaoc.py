@@ -524,6 +524,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.status = {"state": "starting"}
         self.component.review_url = "/server/uboe_vaoc/review"
         self.component.prompt_mode = "auto"
+        self.component.suppress_prompt = False
         self.component.snapshot_url = "http://127.0.0.1/snapshot"
         self.component.archive = None
         self.component.original = None
@@ -1759,6 +1760,61 @@ class ConsoleLibTests(unittest.IsolatedAsyncioTestCase):
         klippy.run_gcode = AsyncMock(side_effect=RuntimeError("klippy down"))
         await console_lib.log_to_console(klippy, "hello", "info")
         klippy.run_gcode.assert_awaited_once()
+
+
+class PromptModeTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.component = module.UboeVaoc.__new__(module.UboeVaoc)
+        self.component.server = Mock()
+        self.component.server.error = lambda message, code=400: RuntimeError(message)
+        self.component.status = {"state": "idle", "message": ""}
+        self.component.review_url = "/server/uboe_vaoc/review"
+        self.component.prompt_mode = "auto"
+        self.component.suppress_prompt = False
+        self.component.prompt_open = False
+
+    def prompt_lines(self):
+        return [str(call.args[1]) for call in self.component.server.send_event.call_args_list
+                if len(call.args) > 1 and "action:prompt" in str(call.args[1])]
+
+    def prompt_shown(self):
+        return any(line.endswith("action:prompt_show") for line in self.prompt_lines())
+
+    def test_parse_settings_final_prompt_mode_options(self):
+        self.assertEqual(module.parse_settings(
+            DEFAULTS, {"full_auto": True, "allow_unverified_motion": True, "suppress_prompt": "False"}
+        )["suppress_prompt"], False)
+        with self.assertRaisesRegex(module.AlignmentError, "suppress_prompt"):
+            module.parse_settings(DEFAULTS, {"suppress_prompt": "maybe"})
+
+    async def test_prompt_mode_final_suppresses_intermediate_prompts_only(self):
+        options = module.parse_settings(DEFAULTS, {"suppress_prompt": True})
+        self.assertTrue(options["suppress_prompt"])
+        # final mode must NOT pop for intermediate gates...
+        self.component.prompt_mode = "final"
+        self.component.set_status("awaiting_detection_confirmation", "Check detection.")
+        self.assertFalse(self.component.prompt_open)
+        # ...and even the final review is suppressed by an explicit remote override.
+        self.component.suppress_prompt = True
+        self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
+        self.assertFalse(self.component.prompt_open)
+        events = [str(call.args) for call in self.component.server.send_event.call_args_list]
+        self.assertTrue(any("Review:" in event for event in events))
+
+    async def test_prompt_mode_final_pops_the_final_review(self):
+        self.component.prompt_mode = "final"
+        self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
+        self.assertEqual(self.component.status["state"], "awaiting_confirmation")
+        self.assertTrue(self.prompt_shown())
+
+    async def test_prompt_mode_auto_pops_final_review_despite_iframe(self):
+        self.component.prompt_mode = "auto"
+        with patch.object(module.UboeVaoc, "has_review_iframe", return_value=True):
+            self.component.set_status("awaiting_center_confirmation", "Approve the result.")
+            self.assertEqual(self.prompt_lines(), [])  # intermediate gate stays suppressed with an iframe
+            self.component.server.send_event.reset_mock()
+            self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
+            self.assertTrue(self.prompt_shown())
 
 
 if __name__ == "__main__":

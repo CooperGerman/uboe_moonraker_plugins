@@ -133,7 +133,7 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
         "max_iterations", "stable_iterations", "tolerance_mm", "repeatability_mm", "max_step_mm",
         "max_total_mm", "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
         "pixel_to_xy", "image_width", "image_height", "allow_unverified_motion",
-        "max_hole_offset_mm", "full_auto", "final_confirmation",
+        "max_hole_offset_mm", "full_auto", "final_confirmation", "suppress_prompt",
     }
     unknown = set(overrides) - allowed
     if unknown:
@@ -161,6 +161,12 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     if not final_confirmation and not full_auto:
         raise AlignmentError("disabling final_confirmation requires full_auto: True")
     result["final_confirmation"] = final_confirmation
+    suppress_prompt = result.get("suppress_prompt", False)
+    if isinstance(suppress_prompt, str) and suppress_prompt.lower() in ("true", "false"):
+        suppress_prompt = suppress_prompt.lower() == "true"
+    if not isinstance(suppress_prompt, bool):
+        raise AlignmentError("suppress_prompt must be true or false")
+    result["suppress_prompt"] = suppress_prompt
     for key in ("max_iterations", "stable_iterations", "image_width", "image_height"):
         value = result[key]
         if isinstance(value, bool) or int(value) != float(value):
@@ -243,10 +249,11 @@ class UboeVaoc:
         self.python = config.get("vision_python", "/usr/bin/python3")
         self.review_url = config.get("review_url", "/server/uboe_vaoc/review").replace("\n", "").replace("\r", "")
         self.prompt_mode = config.get("prompt_mode", "auto")
-        if self.prompt_mode not in ("auto", "always"):
+        if self.prompt_mode not in ("auto", "final", "always"):
             raise config.error(
-                f"prompt_mode must be auto or always (got '{self.prompt_mode}'; "
+                f"prompt_mode must be auto, final, or always (got '{self.prompt_mode}'; "
                 "use 'always' rather than a boolean)")
+        self.suppress_prompt = False
         self.worker = pathlib.Path(__file__).resolve().parent / "tools" / "vaoc_vision.py"
         self.review_page = pathlib.Path(__file__).resolve().parent / "web" / "vaoc-review.html"
         self.archive = None
@@ -444,10 +451,18 @@ class UboeVaoc:
 
     def show_prompt(self, force: bool = False):
         state = self.status["state"]
-        if not force and self.prompt_mode == "auto" and self.has_review_iframe():
-            message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
-            self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
-            return
+        final_review = state == "awaiting_confirmation"
+        if not force:
+            if self.suppress_prompt:
+                message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
+                self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
+                return
+            if self.prompt_mode == "final" and not final_review:
+                return
+            if self.prompt_mode == "auto" and self.has_review_iframe() and not final_review:
+                message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
+                self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
+                return
         buttons = {
             "intervention": [("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                              ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
@@ -911,6 +926,7 @@ class UboeVaoc:
         if mode not in ("start", "align"):
             raise AlignmentError("mode must be start or align")
         options = parse_settings(self.defaults, overrides)
+        self.suppress_prompt = bool(options.get("suppress_prompt", False))
         self.status = {"state": "starting", "message": "Checking printer", "mode": mode,
                    "full_auto": options["full_auto"]}
         self.reset_run_stats()
