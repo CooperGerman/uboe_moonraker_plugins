@@ -60,10 +60,25 @@ if [ -d "${SCRIPT_DIR}/uboe_libs" ]; then
 	fi
 fi
 
-# Link VAOC Klipper macros at the configured destination.
+# Resolve the VAOC Klipper config directory:
+#   1. UBOE_VAOC_CFG_DIR environment variable
+#   2. ~/.config/uboe-moonraker-plugins/vaoc-config-path (first line)
+#   3. Default: ${HOME}/printer_data/config
+UBOE_CFG_PATH_FILE="${HOME}/.config/uboe-moonraker-plugins/vaoc-config-path"
+VAOC_CFG_DIR="${UBOE_VAOC_CFG_DIR:-}"
+if [ -z "${VAOC_CFG_DIR}" ] && [ -f "${UBOE_CFG_PATH_FILE}" ]; then
+    # The file may hold a directory or the full path to uboe_vaoc.cfg.
+    VAOC_CFG_DIR="$(head -n 1 "${UBOE_CFG_PATH_FILE}" | tr -d '[:space:]')"
+    case "${VAOC_CFG_DIR}" in
+        *.cfg) VAOC_CFG_DIR="$(dirname "${VAOC_CFG_DIR}")" ;;
+    esac
+    echo "Using VAOC config directory from ${UBOE_CFG_PATH_FILE}: ${VAOC_CFG_DIR}"
+fi
+VAOC_CFG_DIR="${VAOC_CFG_DIR:-${HOME}/printer_data/config}"
+
+# Link VAOC Klipper macros at the resolved destination.
 # Regular files are preserved only when they differ from the repository source.
 if [ -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg" ]; then
-    VAOC_CFG_DIR="${UBOE_VAOC_CFG_DIR:-${HOME}/printer_data/config}"
     VAOC_CFG_PATH="${VAOC_CFG_DIR}/uboe_vaoc.cfg"
     mkdir -p "${VAOC_CFG_DIR}"
     if [ -L "${VAOC_CFG_PATH}" ]; then
