@@ -1780,6 +1780,18 @@ class PromptModeTests(unittest.IsolatedAsyncioTestCase):
     def prompt_shown(self):
         return any(line.endswith("action:prompt_show") for line in self.prompt_lines())
 
+    async def test_remote_align_normalizes_uppercase_klipper_keys(self):
+        # Klipper passes action_call_remote_method kwargs with uppercase names;
+        # they must be lowercased before hitting the parse_settings whitelist.
+        self.component.defaults = dict(DEFAULTS)
+        self.component.task = None
+        self.component.original = None
+        self.component.session_in_progress = False
+        self.component.start = Mock()
+        self.component.remote_align(FULL_AUTO=True, ALLOW_UNVERIFIED_MOTION=True)
+        self.component.start.assert_called_once_with(
+            "align", {"full_auto": True, "allow_unverified_motion": True})
+
     def test_validate_prompt_mode(self):
         self.assertEqual(module.validate_prompt_mode("Final"), "final")
         with self.assertRaisesRegex(module.AlignmentError, "prompt_mode must be"):

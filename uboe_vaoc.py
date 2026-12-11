@@ -883,8 +883,10 @@ class UboeVaoc:
         self.task = asyncio.create_task(self.run_calibration(distance, bool(allow_auto)))
 
     def _remote(self, mode: str, overrides: dict[str, Any]):
-        """Common remote-entry wrapper: start the run and surface any
+        """Common remote-entry wrapper: normalize the uppercase keys Klipper
+        passes via action_call_remote_method, start the run and surface any
         rejection both to the log and to the Klipper console."""
+        overrides = {str(k).lower(): v for k, v in overrides.items()}
         try:
             self.start(mode, overrides)
         except (AlignmentError, TypeError, ValueError) as exc:
