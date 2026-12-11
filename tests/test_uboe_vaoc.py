@@ -1434,16 +1434,25 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(metadata["tool"], "T0")
         self.assertEqual(metadata["sample"], 1)
 
-    async def test_archive_failure_stops_capture_before_recognition(self):
+    async def test_archive_failure_stops_capture_after_recognition(self):
         response = Mock(body=b"raw snapshot")
         http = Mock(fetch=AsyncMock(return_value=response))
         self.component.archive = Mock()
         self.component.archive.store = AsyncMock(side_effect=OSError("disk full"))
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "radius": 20, "width": 960, "height": 800,
+        })
         with patch.object(module, "AsyncHTTPClient", return_value=http), \
                 patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
             with self.assertRaisesRegex(OSError, "disk full"):
                 await self.component.capture(0, module.parse_settings(DEFAULTS, {}))
-        self.component.vision.assert_not_awaited()
+        # The annotated snapshot must reach the archive after recognition.
+        self.component.vision.assert_awaited_once()
+        self.assertEqual(self.component.archive.store.await_count, 1)
+        metadata = self.component.archive.store.await_args.args[1]
+        self.assertEqual(metadata["vision_operation"], "detect")
+        self.assertEqual(metadata["vision_outcome"], "detected")
+        self.assertIn("detection", metadata)
 
     async def test_archive_status_is_exposed(self):
         self.component.archive = types.SimpleNamespace(
@@ -1454,6 +1463,69 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
             "backend": "nextcloud", "pending": 2,
             "error": "Snapshot upload pending (HTTP 503)", "incomplete": 1,
         })
+        self.assertIn("run_stats", result)
+        self.assertEqual(result["run_stats"]["captures"], 0)
+
+    async def test_detection_snapshots_are_annotated_with_labels_for_training(self):
+        response = Mock(body=b"raw snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.archive = Mock(store=AsyncMock())
+        self.component.vision = AsyncMock(return_value={
+            "center": [480, 400], "radius": 12, "width": 960, "height": 800,
+            "outer": [480, 400, 200], "outer_method": "circle", "edge_support": 0.75,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41], "requires_confirmation": True,
+        })
+        options = module.parse_settings(DEFAULTS, {})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            await self.component.capture(0, options)
+        for call in self.component.archive.store.await_args_list:
+            metadata = call.args[1]
+            self.assertEqual(metadata["source"], "automatic_vaoc")
+            self.assertEqual(metadata["vision_operation"], "detect")
+            self.assertEqual(metadata["vision_outcome"], "detected")
+            self.assertEqual(metadata["detection"]["center_px"], [480, 400])
+            self.assertEqual(metadata["detection"]["radius_px"], 12)
+            self.assertEqual(metadata["detection"]["outer_circle_px"], [480, 400, 200])
+            self.assertEqual(metadata["detection"]["outer_method"], "circle")
+            self.assertEqual(metadata["detection"]["edge_support"], 0.75)
+            self.assertEqual(metadata["detection"]["nozzle_diameter_candidates_mm"], [0.39, 0.41])
+            self.assertEqual(metadata["nozzle_diameter_mm"], 0.4)
+
+    async def test_failed_snapshots_are_annotated_with_the_vision_error(self):
+        response = Mock(body=b"raw snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        self.component.archive = Mock(store=AsyncMock())
+        self.component.vision = AsyncMock(return_value={
+            "error": "No sufficiently clear partial nozzle hole found", "preview": "image",
+        })
+        options = module.parse_settings(DEFAULTS, {})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "partial nozzle hole"):
+                await self.component.capture(0, options)
+        self.component.archive.store.assert_awaited_once()
+        metadata = self.component.archive.store.await_args.args[1]
+        self.assertEqual(metadata["vision_outcome"], "error")
+        self.assertEqual(metadata["vision_error"], "No sufficiently clear partial nozzle hole found")
+        self.assertNotIn("detection", metadata)
+
+    async def test_completed_run_reports_a_recap_of_retries_and_fallbacks(self):
+        self.component.capture = AsyncMock(side_effect=[
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(0)),
+            ("image", {"center": [480, 400], "radius": 20}, printer_state(1)),
+        ] * 3)
+        options = module.parse_settings(DEFAULTS, {})
+        task = asyncio.create_task(self.component.run("align", options))
+        await self.wait_for("awaiting_confirmation")
+        stats = self.component.current_run_stats()
+        self.assertGreaterEqual(stats["iterations"], 1)
+        self.assertEqual(stats["captures"], 2 * stats["iterations"])
+        await self.component.action("accept")
+        await task
+        self.assertEqual(self.component.status["state"], "completed")
+        self.assertEqual(self.component.status["run_stats"]["captures"], stats["captures"])
+        self.assertEqual(self.component.status["run_stats"]["iterations"], stats["iterations"])
 
     async def test_partial_detection_requires_review_even_when_unverified_motion_enabled(self):
         self.component.capture = AsyncMock(side_effect=[

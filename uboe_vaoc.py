@@ -275,6 +275,8 @@ class UboeVaoc:
         }
         self.config_defaults = dict(self.defaults)
         self.status: dict[str, Any] = {"state": "idle", "message": ""}
+        self.run_stats: dict[str, int] = {}
+        self.reset_run_stats()
         self.calibration: dict[str, Any] | None = None
         self.task: asyncio.Task | None = None
         self.decision = asyncio.Queue(maxsize=1)
@@ -332,11 +334,62 @@ class UboeVaoc:
             self.server.send_event("server:gcode_response", f"!! Automatic VAOC failed: {message}")
         logging.info("VAOC auto alignment: %s: %s", state, message)
 
+    def reset_run_stats(self):
+        """Reset per-run counters used for the recap and archive annotations."""
+        self.run_stats = {
+            "captures": 0,
+            "archived_snapshots": 0,
+            "detection_failures": 0,
+            "auto_retries": 0,
+            "ring_recaptures": 0,
+            "fallbacks_accepted": 0,
+            "fallbacks_approved_by_operator": 0,
+            "operator_interventions": 0,
+            "iterations": 0,
+            "corrections_applied": 0,
+            "centering_moves": 0,
+        }
+
+    def current_run_stats(self) -> dict[str, int]:
+        """Return run counters, initializing them if a test bypassed __init__."""
+        if not getattr(self, "run_stats", None):
+            self.reset_run_stats()
+        return self.run_stats
+
+    def bump(self, key: str, amount: int = 1):
+        stats = self.current_run_stats()
+        stats[key] = stats.get(key, 0) + amount
+
+    @staticmethod
+    def annotation_settings(options: dict[str, Any]) -> dict[str, Any]:
+        """Return archive-safe run settings (JSON-serializable, no preview blobs)."""
+        return {key: value for key, value in options.items()
+                if key in ("max_iterations", "stable_iterations", "tolerance_mm",
+                           "repeatability_mm", "max_step_mm", "max_total_mm",
+                           "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
+                           "max_hole_offset_mm", "pixel_to_xy", "image_width",
+                           "image_height", "allow_unverified_motion", "full_auto")}
+
+    @staticmethod
+    def annotation_detection(result: dict[str, Any]) -> dict[str, Any]:
+        """Return the vision detection as a compact ML-training annotation."""
+        detection = {
+            "center_px": result.get("center"),
+            "radius_px": result.get("radius"),
+            "outer_circle_px": result.get("outer"),
+            "outer_method": result.get("outer_method"),
+            "edge_support": result.get("edge_support"),
+            "nozzle_diameter_candidates_mm": result.get("nozzle_diameter_candidates_mm"),
+            "requires_confirmation": result.get("requires_confirmation", False),
+        }
+        return {key: value for key, value in detection.items() if value is not None}
+
     async def get_status(self, request: WebRequest):
         status = dict(self.status)
         status["allow_unverified_motion_default"] = self.defaults["allow_unverified_motion"]
         status["review_iframe_configured"] = self.has_review_iframe()
         status["prompt_mode"] = self.prompt_mode
+        status["run_stats"] = dict(self.current_run_stats())
         if self.session_status is not None:
             status["session_control"] = dict(self.session_status)
         if self.calibration is not None:
@@ -632,6 +685,7 @@ class UboeVaoc:
         self.status = {"state": "starting_calibration", "message": "Starting assisted VAOC calibration",
                        "mode": "calibration", "jog_mm": distance,
                        "automatic_jogs": bool(allow_auto)}
+        self.reset_run_stats()
         self.decision = asyncio.Queue(maxsize=1)
         self.action_pending = False
         self.task = asyncio.create_task(self.run_calibration(distance, bool(allow_auto)))
@@ -786,7 +840,7 @@ class UboeVaoc:
                         self.defaults[key] = value
                     self.set_status("completed_calibration",
                                     "Calibration accepted and saved for this printer.",
-                                    calibration=calibration)
+                                    calibration=calibration, run_stats=dict(self.current_run_stats()))
                     return
         except AbortRequested:
             message = "Assisted calibration aborted."
@@ -845,6 +899,7 @@ class UboeVaoc:
         options = parse_settings(self.defaults, overrides)
         self.status = {"state": "starting", "message": "Checking printer", "mode": mode,
                    "full_auto": options["full_auto"]}
+        self.reset_run_stats()
         self.decision = asyncio.Queue(maxsize=1)
         self.action_pending = False
         self.task = asyncio.create_task(self.run(mode, options))
@@ -902,26 +957,37 @@ class UboeVaoc:
         width = int(self.defaults["image_width"] or 3840)
         height = int(self.defaults["image_height"] or 3104)
         image = base64.b64encode(response.body).decode("ascii")
-        if self.archive is not None:
-            await self.archive.store(response.body, {
-                "source": "assisted_vaoc_calibration",
-                "tool": f"T{tool}",
-                "position": position,
-                "settings": {"pixels_per_mm": provisional_ppm,
-                              "outer_diameter_mm": provisional_outer,
-                              "jog_mm": self.status.get("jog_mm")},
-            })
         result = await self.vision({
             "operation": "calibration_detect", "image": image,
             "pixels_per_mm": provisional_ppm,
             "nozzle_diameter": nozzle,
             "search_radius_mm": search_radius_mm,
         })
+        annotation = {
+            "source": "assisted_vaoc_calibration",
+            "tool": f"T{tool}",
+            "position": position,
+            "settings": {"pixels_per_mm": provisional_ppm,
+                          "outer_diameter_mm": provisional_outer,
+                          "nozzle_diameter_mm": nozzle,
+                          "jog_mm": self.status.get("jog_mm")},
+            "vision_operation": "calibration_detect",
+        }
         if "error" in result:
+            annotation["vision_outcome"] = "error"
+            annotation["vision_error"] = result.get("error")
+            if self.archive is not None:
+                await self.archive.store(response.body, annotation)
             preview = result.get("preview")
             if preview:
                 self.status["images"] = {f"T{tool}": preview}
             raise DetectionError(f"T{tool}: {result['error']}")
+        annotation["vision_outcome"] = "detected"
+        annotation["detection"] = self.annotation_detection(result)
+        if self.archive is not None:
+            await self.archive.store(response.body, annotation)
+            self.bump("archived_snapshots")
+        self.bump("captures")
         if (result["width"], result["height"]) != (width, height):
             raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
         current = await self.check_active(tool)
@@ -983,18 +1049,6 @@ class UboeVaoc:
                 HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
                             headers={"Cache-Control": "no-cache"})
             )
-            if self.archive is not None:
-                await self.archive.store(response.body, {
-                    "source": "automatic_vaoc",
-                    "mode": self.status.get("mode"),
-                    "iteration": self.status.get("iteration"),
-                    "tool": f"T{tool}",
-                    "sample": sample,
-                    "capture_attempt": attempt,
-                    "nozzle_diameter_mm": nozzle,
-                    "position": position,
-                    "settings": options,
-                })
             if len(response.body) > 20 * 1024 * 1024:
                 raise AlignmentError("Snapshot is larger than 20 MiB")
             current = await self.check_active(tool)
@@ -1009,15 +1063,48 @@ class UboeVaoc:
                 "nozzle_diameter": nozzle,
                 "max_hole_offset_mm": options["max_hole_offset_mm"],
             })
+            annotation = {
+                "source": "automatic_vaoc",
+                "mode": self.status.get("mode"),
+                "iteration": self.status.get("iteration"),
+                "tool": f"T{tool}",
+                "sample": sample,
+                "capture_attempt": attempt,
+                "nozzle_diameter_mm": nozzle,
+                "position": position,
+                "settings": self.annotation_settings(options),
+                "vision_operation": "detect",
+            }
             if "error" in result:
+                annotation["vision_outcome"] = "error"
+                annotation["vision_error"] = result.get("error")
+                if result.get("error_code"):
+                    annotation["vision_error_code"] = result["error_code"]
+                if self.archive is not None:
+                    await self.archive.store(response.body, annotation)
+                    self.bump("archived_snapshots")
                 if result.get("error_code") == "outer_not_found" and ring_recaptures < 3:
                     ring_recaptures += 1
+                    self.bump("ring_recaptures")
                     self.set_status("running", f"T{tool} outer ring not found; recapturing ({ring_recaptures}/3).",
                                     images={})
                     await asyncio.sleep(0.25)
                     continue
+                self.bump("detection_failures")
                 self.status["images"] = {f"T{tool}": result["preview"]}
                 raise DetectionError(f"T{tool}: {result['error']}")
+            annotation["vision_outcome"] = "detected"
+            annotation["detection"] = self.annotation_detection(result)
+            if self.archive is not None:
+                await self.archive.store(response.body, annotation)
+                self.bump("archived_snapshots")
+            if options["full_auto"]:
+                try:
+                    validate_full_auto_detection(result, nozzle, allow_reviewable_fallback=True)
+                except DetectionError as exc:
+                    self.bump("detection_failures")
+                    self.status["images"] = {f"T{tool}": result.get("preview")}
+                    raise DetectionError(f"T{tool}: {exc}") from exc
             if options["full_auto"]:
                 try:
                     validate_full_auto_detection(result, nozzle, allow_reviewable_fallback=True)
@@ -1037,6 +1124,7 @@ class UboeVaoc:
                 if options["full_auto"]:
                     # True full-auto trusts validated fallback detections and keeps
                     # converging without pausing for operator review.
+                    self.bump("fallbacks_accepted")
                     self.set_status(
                         "running",
                         f"T{tool} fallback detection accepted automatically "
@@ -1049,6 +1137,7 @@ class UboeVaoc:
                     choice = await self.decision.get()
                     if choice == "abort":
                         raise AbortRequested()
+                    self.bump("fallbacks_approved_by_operator")
                     self.action_pending = False
                     self.set_status("running", f"Checking T{tool} fallback detection.")
                     self.check_abort()
@@ -1169,6 +1258,7 @@ class UboeVaoc:
                     await self.klippy.run_gcode("_UBOE_VAOC_GUARDED_LOAD T=0\nM400")
                     self.check_abort()
                     image0, t0, status0 = await self.capture(0, options)
+                    self.bump("captures")
                     self.check_abort()
                     center_x, center_y = camera_center_correction(t0["center"], options)
                     center_step = math.hypot(center_x, center_y)
@@ -1216,6 +1306,7 @@ class UboeVaoc:
                             f"CONTROL_Z={saved['idex_zcontrolpoint']:.9f}\nM400")
                         total += center_step
                         centering_attempts += 1
+                        self.bump("centering_moves")
                         stable = 0
                         if not options["full_auto"]:
                             expected = [position[0] + center_x, position[1] + center_y, position[2]]
@@ -1225,6 +1316,7 @@ class UboeVaoc:
                     await self.klippy.run_gcode("_UBOE_VAOC_GUARDED_LOAD T=1\nM400")
                     self.check_abort()
                     image1, t1, status1 = await self.capture(1, options)
+                    self.bump("captures")
                     self.check_abort()
                 except DetectionError as exc:
                     if options["full_auto"]:
@@ -1232,6 +1324,7 @@ class UboeVaoc:
                         # only a sustained failure breaks out to the operator.
                         detection_failures += 1
                         if detection_failures <= FULL_AUTO_DETECTION_RETRIES:
+                            self.bump("auto_retries")
                             self.set_status(
                                 "running",
                                 f"{exc} Retrying automatically "
@@ -1239,6 +1332,7 @@ class UboeVaoc:
                             await asyncio.sleep(0.25)
                             continue
                         self.status["images"] = {}
+                        self.bump("operator_interventions")
                         self.set_status(
                             "intervention",
                             f"{exc} Full-auto exhausted its {FULL_AUTO_DETECTION_RETRIES} automatic retries; "
@@ -1265,6 +1359,7 @@ class UboeVaoc:
                        status1["save_variables"]["variables"][key] for key in keys):
                     raise AlignmentError("VAOC control point or offsets changed during measurement")
                 iteration += 1
+                self.current_run_stats()["iterations"] = iteration
                 dx = t1["center"][0] - t0["center"][0]
                 dy = t1["center"][1] - t0["center"][1]
                 a, b, c, d = options["pixel_to_xy"]
@@ -1315,7 +1410,8 @@ class UboeVaoc:
                             )
                         await self.database.delete_item("uboe_vaoc", "pending")
                         self.original = None
-                        self.set_status("completed", "Alignment accepted.")
+                        self.set_status("completed", "Alignment accepted.",
+                                        run_stats=dict(self.current_run_stats()))
                         return
                     stable = 0
                     self.action_pending = False
@@ -1377,6 +1473,7 @@ class UboeVaoc:
                     f"CONTROL_Z={saved['idex_zcontrolpoint']:.9f}"
                 )
                 total += step
+                self.bump("corrections_applied")
                 if not options["full_auto"]:
                     expected = [position[0] + x, position[1] + y, position[2]]
                     await self.review_centered_position(1, options, expected)

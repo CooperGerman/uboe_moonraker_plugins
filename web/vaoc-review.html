@@ -63,6 +63,7 @@
             <tr><th scope="row">Calibration mode</th><td id="motion-mode"></td></tr>
             <tr><th scope="row">Prompts</th><td id="prompt-delivery"></td></tr>
             <tr><th scope="row">Result</th><td id="completion"></td></tr>
+            <tr id="recap-row" hidden><th scope="row">Run recap</th><td id="recap"></td></tr>
             <tr><th scope="row">Snapshot archive</th><td id="archive"></td></tr>
         </tbody>
     </table>
@@ -365,6 +366,27 @@
                 document.getElementById('completion').textContent = state.state === 'completed' ?
                     `Alignment accepted and offsets saved.${state.mode === 'align' ? ' VAOC was left open; end it using your normal VAOC controls when safe.' : ''}` :
                     state.state === 'completed_calibration' ? 'Calibration accepted and saved for this printer.' : '';
+                const stats = state.run_stats;
+                const recapRow = document.getElementById('recap-row');
+                if (stats && ['completed', 'completed_calibration', 'aborted', 'error', 'intervention'].includes(state.state)) {
+                    recapRow.hidden = false;
+                    const lines = [
+                        `Captures: ${stats.captures}`,
+                        `Iterations: ${stats.iterations}`,
+                        `Corrections applied: ${stats.corrections_applied}`,
+                        `Centering moves: ${stats.centering_moves}`,
+                        `Ring recaptures: ${stats.ring_recaptures}`,
+                        `Detection failures: ${stats.detection_failures}`,
+                        `Automatic retries: ${stats.auto_retries}`,
+                        `Fallbacks auto-accepted: ${stats.fallbacks_accepted}`,
+                        `Fallbacks operator-approved: ${stats.fallbacks_approved_by_operator}`,
+                        `Operator interventions: ${stats.operator_interventions}`,
+                        `Snapshots archived: ${stats.archived_snapshots}`,
+                    ];
+                    document.getElementById('recap').textContent = lines.join('; ') + '.';
+                } else {
+                    recapRow.hidden = true;
+                }
                 const instructions = {
                     awaiting_calibration_reference: 'Confirm T0 is at the camera origin and the detected hole is correct, then capture the reference.',
                     awaiting_calibration_x: 'Use the guarded Jog X button to move T0 in positive machine X and capture the sample.',

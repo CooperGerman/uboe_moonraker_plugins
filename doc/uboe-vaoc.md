@@ -153,14 +153,41 @@ For compatibility, an existing configuration specifying
 `snapshot_archive_backend: local` explicitly to keep local-only archiving even
 when credentials are configured. When archiving is disabled no backend is used.
 
-The archive saves each original snapshot and capture metadata locally before
-recognition, including failed detections. If local saving fails, the alignment
-fails and attempts to restore its original offsets. In Nextcloud mode a
+Each archived record stores the original snapshot alongside its
+`record.json`, which doubles as a training annotation:
+
+- **context fields**: `source` (`automatic_vaoc` or
+  `assisted_vaoc_calibration`), `tool`, `sample`, `capture_attempt`,
+  `iteration`, `mode`, `position` (machine coordinates), `nozzle_diameter_mm`
+  (the configured/saved diameter for that tool), and the sanitized `settings`
+  used for the run (resolution, pixel scale, tolerances, motion limits).
+- **vision outcome**: `vision_operation` (`detect` or `calibration_detect`),
+  `vision_outcome` (`detected` or `error`).
+- **labels** (when `vision_outcome` is `detected`): a `detection` object with
+  `center_px` and `radius_px` (the nozzle hole circle in image pixels),
+  `outer_circle_px` (center X, center Y, radius of the outer sock circle),
+  `outer_method` (`circle`, `targeted_circle` or `saturated_color`),
+  `edge_support` (fraction of edge-supported samples along the hole circle),
+  `nozzle_diameter_candidates_mm` (the two independent hole-size estimates),
+  and `requires_confirmation`. Together with the run `position` and
+  `settings.pixels_per_mm`, these give full pixel-to-millimeter ground truth.
+- **errors** (when `vision_outcome` is `error`): `vision_error` and optionally
+  `vision_error_code`, so failed images can be curated as negatives or used
+  for hard-example mining.
+
+Snapshots are archived after image recognition so every image carries its
+detection outcome; if archiving fails, the alignment fails and attempts to
+restore its original offsets. In Nextcloud mode a
 background worker uploads the image and JSON metadata, reads them back to
 verify their checksums, and retries failures. Switching an existing local
 archive to Nextcloud also uploads its previously saved, unuploaded records.
 The review page and status API show the backend, upload status and incomplete
-records; upload failures are also logged. Local copies are retained after
+records; upload failures are also logged. Runs track counters for captures,
+iterations, corrections, centering moves, ring recaptures, detection
+failures, automatic retries, accepted and operator-approved fallbacks, and
+operator interventions; the review page summarizes them in a **Run recap**
+row after a run completes, and the status API exposes them as `run_stats`.
+Local copies are retained after
 upload: monitor disk space and manage retention manually. After a crash,
 complete partial records are recovered on restart; incomplete records are
 reported for manual inspection and are not uploaded.
