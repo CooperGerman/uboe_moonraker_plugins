@@ -18,7 +18,7 @@ from ..components.uboe_metadata import (
 	ExtrusionPoints,
 )
 
-from ..uboe_libs.console import log_to_console
+from .uboe_libs.console import log_to_console
 
 if TYPE_CHECKING:
 	from ..components.spoolman import SpoolManager

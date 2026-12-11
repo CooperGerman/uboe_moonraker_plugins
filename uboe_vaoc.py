@@ -14,7 +14,7 @@ from urllib.parse import urlsplit
 from tornado.httpclient import AsyncHTTPClient, HTTPRequest
 
 from ..common import RequestType
-from ..uboe_libs.console import log_to_console
+from .uboe_libs.console import log_to_console
 from .uboe_vaoc_archive import SnapshotArchive
 
 if TYPE_CHECKING:

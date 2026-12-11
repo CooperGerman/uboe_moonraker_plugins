@@ -34,11 +34,11 @@ spec.loader.exec_module(module)
 from vaoc_test.components.uboe_vaoc_archive import ArchiveError
 
 
-libs = types.ModuleType("vaoc_test.uboe_libs")
+libs = types.ModuleType("vaoc_test.components.uboe_libs")
 libs.__path__ = [str(ROOT / "uboe_libs")]
-sys.modules["vaoc_test.uboe_libs"] = libs
+sys.modules["vaoc_test.components.uboe_libs"] = libs
 console_spec = importlib.util.spec_from_file_location(
-    "vaoc_test.uboe_libs.console", ROOT / "uboe_libs" / "console.py"
+    "vaoc_test.components.uboe_libs.console", ROOT / "uboe_libs" / "console.py"
 )
 console_lib = importlib.util.module_from_spec(console_spec)
 sys.modules[console_spec.name] = console_lib
