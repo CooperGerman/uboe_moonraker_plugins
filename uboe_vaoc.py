@@ -88,7 +88,9 @@ PROMPT_STATES: dict[str, set[str]] = {
 }
 
 # Ordered choices for the prompt_mode setting (config and session parameter).
-PROMPT_MODES = ("auto", "always", "final", "detection_approval")
+# "never" never raises a dialog: notices and the button actions are written
+# to the console as plain text instead.
+PROMPT_MODES = ("auto", "always", "final", "detection_approval", "never")
 
 
 # Session parameters accepted by the uboe_vaoc_set_param remote method.
@@ -421,6 +423,8 @@ class UboeVaoc:
         ``detection_approval`` pop only their dedicated decision states.
         """
         mode = self.effective_prompt_mode()
+        if mode == "never":
+            return False
         allowed_modes = PROMPT_STATES.get(state)
         if not allowed_modes:
             return False
@@ -440,8 +444,12 @@ class UboeVaoc:
         if state in PROMPT_STATES:
             if self.should_prompt(state):
                 self.show_prompt()
-            elif self.prompt_open:
-                self.close_prompt()
+            else:
+                # Suppressed dialog: still surface the decision as console
+                # text so "never" mode keeps the operator informed.
+                self.log_prompt_as_text(state)
+                if self.prompt_open:
+                    self.close_prompt()
         elif state == "error":
             self.server.send_event("server:gcode_response", f"!! Automatic VAOC failed: {message}")
         logging.info("VAOC auto alignment: %s: %s", state, message)
@@ -547,17 +555,10 @@ class UboeVaoc:
                 return True
         return False
 
-    def show_prompt(self, force: bool = False):
-        """Emit the action:prompt dialog lines for the current state, or a
-        console notice when prompting is suppressed. ``force`` (used by
-        uboe_vaoc_show) bypasses every suppression rule."""
-        state = self.status["state"]
-        if not force:
-            if not self.should_prompt(state):
-                message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
-                self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
-                return
-        buttons = {
+    def prompt_buttons(self, state: str):
+        """Return the (label, command, color) dialog buttons for a state, or
+        None when the state has no dialog."""
+        return {
             "intervention": [("Retry", "UBOE_AUTO_VAOC_RETRY", "primary"),
                              ("Abort", "UBOE_AUTO_VAOC_ABORT", "error")],
             "awaiting_fallback_confirmation": [("Approve detection", "UBOE_AUTO_VAOC_APPROVE", "warning"),
@@ -592,6 +593,33 @@ class UboeVaoc:
             "completed_calibration": [("Run alignment", "UBOE_AUTO_VAOC_ALIGN", "primary"),
                                       ("Discard calibration", "UBOE_AUTO_VAOC_CALIBRATION_DISCARD", "error")],
         }.get(state)
+
+    def log_prompt_as_text(self, state: str):
+        """Write a suppressed dialog to the console as plain text: the state
+        message, the review URL, and the dialog buttons as operator-oriented
+        action hints (macro name + what it does)."""
+        buttons = self.prompt_buttons(state)
+        message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
+        lines = [f"{message} Review: {self.review_url}"]
+        for label, command, _color in buttons or []:
+            lines.append(f"To {label.lower()}, send: {command}")
+        if not buttons:
+            lines.append("No actions are available in this state.")
+        self.server.send_event(
+            "server:gcode_response",
+            "\n".join(f"// {line}" for line in lines))
+
+    def show_prompt(self, force: bool = False):
+        """Emit the action:prompt dialog lines for the current state, or a
+        console notice (with the available actions spelled out as text) when
+        prompting is suppressed. ``force`` (used by uboe_vaoc_show) bypasses
+        every suppression rule."""
+        state = self.status["state"]
+        if not force:
+            if not self.should_prompt(state):
+                self.log_prompt_as_text(state)
+                return
+        buttons = self.prompt_buttons(state)
         if state in ("awaiting_calibration_x", "awaiting_calibration_return_x",
                      "awaiting_calibration_y", "awaiting_calibration_return_y"):
             expected = self.status.get("expected_position")

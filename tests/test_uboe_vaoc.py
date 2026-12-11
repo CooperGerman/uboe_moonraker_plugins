@@ -1859,6 +1859,18 @@ class PromptModeTests(unittest.IsolatedAsyncioTestCase):
         self.component.set_status("awaiting_confirmation", "Review the nozzles.")
         self.assertTrue(self.prompt_shown())
 
+    async def test_prompt_mode_never_writes_actions_as_console_text(self):
+        self.component.prompt_mode = "never"
+        self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
+        self.assertFalse(self.prompt_shown())
+        lines = [str(call.args[1]) for call in self.component.server.send_event.call_args_list
+                 if len(call.args) > 1 and call.args[0] == "server:gcode_response"
+                 and not str(call.args[1]).endswith("action:prompt_show")]
+        text = "\n".join(lines)
+        self.assertIn("Review the nozzles before accepting", text)
+        self.assertIn("To accept alignment, send: UBOE_AUTO_VAOC_ACCEPT", text)
+        self.assertIn("To abort, send: UBOE_AUTO_VAOC_ABORT", text)
+
     async def test_prompt_mode_final_pops_the_final_review(self):
         self.component.prompt_mode = "final"
         self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
