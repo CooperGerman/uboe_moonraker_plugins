@@ -1,4 +1,14 @@
-"""Headless, operator-confirmed VAOC alignment."""
+"""Headless, operator-confirmed VAOC alignment.
+
+Moonraker component driving an automatic View-Assisted Offset Correction
+(VAOC) run: it photographs both nozzle tips through the VAOC camera, detects
+the nozzle holes with an external vision worker, applies guarded IDEX tool
+offset corrections in a closed loop, and journals every step so an
+interrupted run can be safely restored. Operator touchpoints (detection
+approvals, corrections and the final review) are surfaced either as Mainsail
+action:prompt dialogs or as console notices plus the review web page,
+depending on ``prompt_mode`` and the review-iframe configuration.
+"""
 
 from __future__ import annotations
 
@@ -23,7 +33,7 @@ if TYPE_CHECKING:
 
 
 class AlignmentError(Exception):
-    pass
+    """A VAOC request or automated run step failed and must be surfaced."""
 
 
 # Number of automatic retries for transient detection failures in full-auto
@@ -55,6 +65,38 @@ STATE_ACTIONS: dict[str, set[str]] = {
 def allowed_actions(state: str) -> set[str]:
     """Return the actions permitted in the given automation state."""
     return STATE_ACTIONS.get(state, set())
+
+
+# Automation states that represent a decision the operator may be asked to
+# make through a Mainsail action:prompt. Map each to the prompt_mode values
+# that surface it. States absent from this table never raise a prompt.
+PROMPT_STATES: dict[str, set[str]] = {
+    "intervention": {"always"},
+    "awaiting_fallback_confirmation": {"always", "detection_approval"},
+    "awaiting_reference_center": {"always", "detection_approval"},
+    "awaiting_detection_confirmation": {"always", "detection_approval"},
+    "awaiting_center_confirmation": {"always"},
+    "awaiting_confirmation": {"always", "final"},
+    "recovery": {"always"},
+    "awaiting_calibration_reference": {"always", "detection_approval"},
+    "awaiting_calibration_x": {"always"},
+    "awaiting_calibration_return_x": {"always"},
+    "awaiting_calibration_y": {"always"},
+    "awaiting_calibration_return_y": {"always"},
+    "awaiting_calibration_confirmation": {"always"},
+    "completed_calibration": {"always", "final"},
+}
+
+# Ordered choices for the prompt_mode setting (config and session parameter).
+PROMPT_MODES = ("auto", "always", "final", "detection_approval")
+
+
+def validate_prompt_mode(mode: Any) -> str:
+    """Validate and normalize a prompt_mode value from config or a remote call."""
+    if not isinstance(mode, str) or mode.lower() not in PROMPT_MODES:
+        raise AlignmentError(
+            f"prompt_mode must be one of {', '.join(PROMPT_MODES)} (got '{mode}')")
+    return mode.lower()
 
 
 def camera_center_offset(center: list[float], options: dict[str, Any]) -> tuple[float, float]:
@@ -129,11 +171,17 @@ def solve_pixel_to_xy(origin: list[float], x_sample: list[float], y_sample: list
 
 
 def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[str, Any]:
+    """Merge run defaults with remote/API overrides and validate every field.
+
+    Raises AlignmentError listing unknown keys and any value failing its
+    range/type/consistency check. Returns a fully typed options dictionary
+    used by ``run()``.
+    """
     allowed = {
         "max_iterations", "stable_iterations", "tolerance_mm", "repeatability_mm", "max_step_mm",
         "max_total_mm", "settle_seconds", "pixels_per_mm", "outer_diameter_mm",
         "pixel_to_xy", "image_width", "image_height", "allow_unverified_motion",
-        "max_hole_offset_mm", "full_auto", "final_confirmation", "suppress_prompt",
+        "max_hole_offset_mm", "full_auto", "final_confirmation",
     }
     unknown = set(overrides) - allowed
     if unknown:
@@ -161,12 +209,6 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
     if not final_confirmation and not full_auto:
         raise AlignmentError("disabling final_confirmation requires full_auto: True")
     result["final_confirmation"] = final_confirmation
-    suppress_prompt = result.get("suppress_prompt", False)
-    if isinstance(suppress_prompt, str) and suppress_prompt.lower() in ("true", "false"):
-        suppress_prompt = suppress_prompt.lower() == "true"
-    if not isinstance(suppress_prompt, bool):
-        raise AlignmentError("suppress_prompt must be true or false")
-    result["suppress_prompt"] = suppress_prompt
     for key in ("max_iterations", "stable_iterations", "image_width", "image_height"):
         value = result[key]
         if isinstance(value, bool) or int(value) != float(value):
@@ -215,6 +257,14 @@ def parse_settings(defaults: dict[str, Any], overrides: dict[str, Any]) -> dict[
 
 def select_representative(captures: list[tuple[str, dict[str, Any]]],
                           options: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """Pick the most representative capture from a settled series.
+
+    Computes the machine-space distance between every pair of detected
+    centers, refuses the series when the spread exceeds the configured
+    repeatability limit, and returns the capture whose center is closest to
+    all others. The returned detection carries a ``requires_confirmation``
+    flag when any capture needed a fallback method.
+    """
     a, b, c, d = options["pixel_to_xy"]
     distances = [0.0] * len(captures)
     max_distance = 0.0
@@ -241,19 +291,21 @@ def select_representative(captures: list[tuple[str, dict[str, Any]]],
 
 
 class UboeVaoc:
+    """Moonraker component orchestrating automatic VAOC alignment runs."""
+
     def __init__(self, config: ConfigHelper):
+        """Parse the [uboe_vaoc] config, load calibration defaults and
+        register the HTTP endpoints, remote methods and notifications."""
         self.server = config.get_server()
         self.klippy = self.server.lookup_component("klippy_apis")
         self.database = self.server.lookup_component("database")
         self.snapshot_url = config.get("snapshot_url", "http://127.0.0.1:8080/?action=snapshot")
         self.python = config.get("vision_python", "/usr/bin/python3")
         self.review_url = config.get("review_url", "/server/uboe_vaoc/review").replace("\n", "").replace("\r", "")
-        self.prompt_mode = config.get("prompt_mode", "auto")
-        if self.prompt_mode not in ("auto", "final", "always"):
-            raise config.error(
-                f"prompt_mode must be auto, final, or always (got '{self.prompt_mode}'; "
-                "use 'always' rather than a boolean)")
-        self.suppress_prompt = False
+        self.prompt_mode = self._config_prompt_mode(config)
+        # Per-session parameter overrides set through uboe_vaoc_set_param.
+        # Validated at call time; consulted by show_prompt().
+        self.session_params: dict[str, str] = {}
         self.worker = pathlib.Path(__file__).resolve().parent / "tools" / "vaoc_vision.py"
         self.review_page = pathlib.Path(__file__).resolve().parent / "web" / "vaoc-review.html"
         self.archive = None
@@ -311,6 +363,7 @@ class UboeVaoc:
         self.server.register_remote_method("uboe_vaoc_calibrate", self.remote_calibrate)
         self.server.register_remote_method("uboe_vaoc_action", self.remote_action)
         self.server.register_remote_method("uboe_vaoc_show", self.remote_show)
+        self.server.register_remote_method("uboe_vaoc_set_param", self.remote_set_param)
         self.server.register_endpoint("/server/uboe_vaoc/status", RequestType.GET, self.get_status)
         self.server.register_endpoint("/server/uboe_vaoc/start", RequestType.POST, self.api_start)
         self.server.register_endpoint("/server/uboe_vaoc/action", RequestType.POST, self.api_action)
@@ -322,6 +375,8 @@ class UboeVaoc:
         self.server.register_notification("uboe_vaoc:status", "uboe_vaoc_status")
 
     async def component_init(self):
+        """Restore a journaled interrupted run and stored calibration, then
+        start the snapshot-archive uploader."""
         self.original = await self.database.get_item("uboe_vaoc", "pending", None)
         self.calibration = await self.database.get_item("uboe_vaoc", "calibration", None)
         if isinstance(self.calibration, dict):
@@ -336,20 +391,48 @@ class UboeVaoc:
             await self.archive.start()
 
     async def close(self):
+        """Stop background workers on server shutdown."""
         if self.archive is not None:
             await self.archive.close()
 
+    def effective_prompt_mode(self) -> str:
+        """Resolve the active prompt mode: the session override set through
+        uboe_vaoc_set_param wins over the configured prompt_mode."""
+        override = self.session_params.get("prompt_mode")
+        return validate_prompt_mode(override) if override else self.prompt_mode
+
+    def should_prompt(self, state: str) -> bool:
+        """Decide whether a state raises a Mainsail prompt.
+
+        Combines the effective prompt mode (config or session override) with
+        the review-iframe detection: in ``auto`` mode an intermediate gate is
+        demoted to a console notice when the review iframe is configured,
+        because the operator is assumed to already watch the review page.
+        The final review always pops in ``auto``; ``final`` and
+        ``detection_approval`` pop only their dedicated decision states.
+        """
+        mode = self.effective_prompt_mode()
+        allowed_modes = PROMPT_STATES.get(state)
+        if not allowed_modes:
+            return False
+        if mode == "auto":
+            if state == "awaiting_confirmation":
+                return True
+            return not self.has_review_iframe()
+        return mode in allowed_modes
+
     def set_status(self, state: str, message: str, **values: Any):
+        """Update run state, broadcast it, and raise/close the prompt dialog
+        as dictated by should_prompt()."""
         self.status.update(state=state, message=message, **values)
         notification = {k: v for k, v in self.status.items()
                 if k not in ("images", "calibration_images")}
         self.server.send_event("uboe_vaoc:status", notification)
-        if state in ("intervention", "awaiting_fallback_confirmation", "awaiting_reference_center", "awaiting_detection_confirmation", "awaiting_center_confirmation", "awaiting_confirmation",
-                     "recovery", "awaiting_calibration_reference", "awaiting_calibration_x",
-                     "awaiting_calibration_return_x", "awaiting_calibration_y",
-                     "awaiting_calibration_return_y", "awaiting_calibration_confirmation",
-                     "completed_calibration"):
-            self.show_prompt()
+        if state in PROMPT_STATES:
+            if self.should_prompt(state):
+                self.show_prompt()
+            elif self.prompt_open:
+                self.close_prompt()
         elif state == "error":
             self.server.send_event("server:gcode_response", f"!! Automatic VAOC failed: {message}")
         logging.info("VAOC auto alignment: %s: %s", state, message)
@@ -406,10 +489,13 @@ class UboeVaoc:
         return {key: value for key, value in detection.items() if value is not None}
 
     async def get_status(self, request: WebRequest):
+        """HTTP status API: run state, review config, run stats, calibration
+        and snapshot-archive health."""
         status = dict(self.status)
         status["allow_unverified_motion_default"] = self.defaults["allow_unverified_motion"]
         status["review_iframe_configured"] = self.has_review_iframe()
         status["prompt_mode"] = self.prompt_mode
+        status["session_params"] = dict(self.session_params)
         status["run_stats"] = dict(self.current_run_stats())
         if self.session_status is not None:
             status["session_control"] = dict(self.session_status)
@@ -425,9 +511,12 @@ class UboeVaoc:
         return status
 
     async def get_review(self, request: WebRequest):
+        """Serve the standalone review page (snapshots + action buttons)."""
         return self.review_page.read_text(encoding="utf-8")
 
     def has_review_iframe(self) -> bool:
+        """Check whether Moonraker's webcam registry holds an enabled iframe
+        webcam pointing at the review page."""
         manager = self.server.lookup_component("webcam", None)
         if manager is None or not callable(getattr(manager, "get_webcams", None)):
             return False
@@ -450,16 +539,12 @@ class UboeVaoc:
         return False
 
     def show_prompt(self, force: bool = False):
+        """Emit the action:prompt dialog lines for the current state, or a
+        console notice when prompting is suppressed. ``force`` (used by
+        uboe_vaoc_show) bypasses every suppression rule."""
         state = self.status["state"]
-        final_review = state == "awaiting_confirmation"
         if not force:
-            if self.suppress_prompt:
-                message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
-                self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
-                return
-            if self.prompt_mode == "final" and not final_review:
-                return
-            if self.prompt_mode == "auto" and self.has_review_iframe() and not final_review:
+            if not self.should_prompt(state):
                 message = str(self.status["message"]).replace("\n", " ").replace("\r", " ")
                 self.server.send_event("server:gcode_response", f"// Automatic VAOC: {message} Review: {self.review_url}")
                 return
@@ -542,12 +627,37 @@ class UboeVaoc:
         self.prompt_open = True
 
     def close_prompt(self):
+        """Close the currently open action:prompt dialog, if any."""
         if self.prompt_open:
             self.server.send_event("server:gcode_response", "// action:prompt_end")
             self.prompt_open = False
 
     def remote_show(self):
+        """Remote method: force-show the prompt for the current state."""
         self.show_prompt(force=True)
+
+    def _config_prompt_mode(self, config: ConfigHelper) -> str:
+        """Read and validate the configured prompt_mode, raising Moonraker's
+        config error type on a bad value."""
+        try:
+            return validate_prompt_mode(config.get("prompt_mode", "auto"))
+        except AlignmentError as exc:
+            raise config.error(str(exc)) from exc
+
+    def remote_set_param(self, **params: Any):
+        """Remote method: apply session parameter overrides from a Klipper
+        macro (uboe_vaoc_set_param). Only prompt_mode is currently supported;
+        overrides persist until changed again or until the next run starts."""
+        if not params:
+            raise AlignmentError("uboe_vaoc_set_param requires at least one parameter")
+        normalized = {str(key).lower(): value for key, value in params.items()}
+        unknown = set(normalized) - {"prompt_mode"}
+        if unknown:
+            raise AlignmentError(
+                f"Unknown session parameters: {', '.join(sorted(unknown))}")
+        if "prompt_mode" in normalized:
+            self.session_params["prompt_mode"] = validate_prompt_mode(normalized["prompt_mode"])
+            logging.info("VAOC session prompt_mode set to %s", self.session_params["prompt_mode"])
 
     async def api_start(self, request: WebRequest):
         args = dict(request.get_args())
@@ -676,9 +786,13 @@ class UboeVaoc:
             self.session_in_progress = False
 
     def remote_start(self, **overrides: Any):
+        """Remote method: launch a full automatic run in ``start`` mode
+        (opens the VAOC session, aligns, closes it on success)."""
         self._remote("start", overrides)
 
     def remote_align(self, **overrides: Any):
+        """Remote method: launch an automatic run in ``align`` mode inside an
+        already-open VAOC session."""
         self._remote("align", overrides)
 
     def remote_calibrate(self, jog_mm: float = 0.5, allow_unverified_motion: bool | str | None = None):
@@ -720,6 +834,8 @@ class UboeVaoc:
         self.task = asyncio.create_task(self.run_calibration(distance, bool(allow_auto)))
 
     def _remote(self, mode: str, overrides: dict[str, Any]):
+        """Common remote-entry wrapper: start the run and surface any
+        rejection both to the log and to the Klipper console."""
         try:
             self.start(mode, overrides)
         except (AlignmentError, TypeError, ValueError) as exc:
@@ -917,6 +1033,12 @@ class UboeVaoc:
             f"CONTROL_Z={variables['idex_zcontrolpoint']:.9f}\nM400")
 
     def start(self, mode: str, overrides: dict[str, Any]):
+        """Validate the request and spawn the alignment task.
+
+        Rejects concurrent runs, un-restored interrupted runs and invalid
+        modes/options. Session parameters survive across runs until changed;
+        the per-run run statistics are reset here.
+        """
         if self.session_in_progress:
             raise AlignmentError("VAOC session control is in progress")
         if self.task is not None and not self.task.done():
@@ -926,7 +1048,6 @@ class UboeVaoc:
         if mode not in ("start", "align"):
             raise AlignmentError("mode must be start or align")
         options = parse_settings(self.defaults, overrides)
-        self.suppress_prompt = bool(options.get("suppress_prompt", False))
         self.status = {"state": "starting", "message": "Checking printer", "mode": mode,
                    "full_auto": options["full_auto"]}
         self.reset_run_stats()
@@ -1188,6 +1309,7 @@ class UboeVaoc:
         return image, result, current
 
     async def vision(self, request: dict[str, Any]):
+        """Run the external vision worker on a snapshot request."""
         proc = await asyncio.create_subprocess_exec(
             self.python, str(self.worker), stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -1205,6 +1327,8 @@ class UboeVaoc:
         return json.loads(out)
 
     async def restore(self):
+        """Restore the journaled original offsets after a failed or aborted
+        run; leaves the VAOC session open."""
         if self.original is None:
             raise AlignmentError("No saved offsets to restore")
         status = await self.query()
@@ -1559,11 +1683,11 @@ class UboeVaoc:
 
 
 class DetectionError(AlignmentError):
-    pass
+    """Vision detection failed or produced an implausible result."""
 
 
 class AbortRequested(Exception):
-    pass
+    """Raised inside a run loop when the operator issued an abort."""
 
 
 def load_component(config: ConfigHelper) -> UboeVaoc:

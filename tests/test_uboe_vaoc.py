@@ -524,7 +524,6 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.status = {"state": "starting"}
         self.component.review_url = "/server/uboe_vaoc/review"
         self.component.prompt_mode = "auto"
-        self.component.suppress_prompt = False
         self.component.snapshot_url = "http://127.0.0.1/snapshot"
         self.component.archive = None
         self.component.original = None
@@ -535,6 +534,7 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.component.decision = asyncio.Queue(maxsize=1)
         self.component.action_pending = False
         self.component.prompt_open = False
+        self.component.session_params = {}
         self.component.defaults = DEFAULTS.copy()
         self.component.config_defaults = DEFAULTS.copy()
         self.component.calibration = None
@@ -1770,8 +1770,8 @@ class PromptModeTests(unittest.IsolatedAsyncioTestCase):
         self.component.status = {"state": "idle", "message": ""}
         self.component.review_url = "/server/uboe_vaoc/review"
         self.component.prompt_mode = "auto"
-        self.component.suppress_prompt = False
         self.component.prompt_open = False
+        self.component.session_params = {}
 
     def prompt_lines(self):
         return [str(call.args[1]) for call in self.component.server.send_event.call_args_list
@@ -1780,26 +1780,60 @@ class PromptModeTests(unittest.IsolatedAsyncioTestCase):
     def prompt_shown(self):
         return any(line.endswith("action:prompt_show") for line in self.prompt_lines())
 
-    def test_parse_settings_final_prompt_mode_options(self):
-        self.assertEqual(module.parse_settings(
-            DEFAULTS, {"full_auto": True, "allow_unverified_motion": True, "suppress_prompt": "False"}
-        )["suppress_prompt"], False)
-        with self.assertRaisesRegex(module.AlignmentError, "suppress_prompt"):
-            module.parse_settings(DEFAULTS, {"suppress_prompt": "maybe"})
+    def test_validate_prompt_mode(self):
+        self.assertEqual(module.validate_prompt_mode("Final"), "final")
+        with self.assertRaisesRegex(module.AlignmentError, "prompt_mode must be"):
+            module.validate_prompt_mode(True)
+        with self.assertRaisesRegex(module.AlignmentError, "prompt_mode must be"):
+            module.validate_prompt_mode("sometimes")
+
+    def test_remote_set_param_validates_and_overrides(self):
+        self.component.prompt_mode = "always"
+        self.component.remote_set_param(prompt_mode="final")
+        self.assertEqual(self.component.effective_prompt_mode(), "final")
+        self.component.remote_set_param(PROMPT_MODE="AUTO")
+        self.assertEqual(self.component.effective_prompt_mode(), "auto")
+        with self.assertRaisesRegex(module.AlignmentError, "Unknown session parameters"):
+            self.component.remote_set_param(nonsense=1)
+        with self.assertRaisesRegex(module.AlignmentError, "prompt_mode must be"):
+            self.component.remote_set_param(prompt_mode="nope")
+
+    def test_remote_set_param_requires_a_parameter(self):
+        with self.assertRaisesRegex(module.AlignmentError, "requires at least one"):
+            self.component.remote_set_param()
 
     async def test_prompt_mode_final_suppresses_intermediate_prompts_only(self):
-        options = module.parse_settings(DEFAULTS, {"suppress_prompt": True})
-        self.assertTrue(options["suppress_prompt"])
-        # final mode must NOT pop for intermediate gates...
+        # final mode must NOT pop for intermediate gates but pops the final review.
         self.component.prompt_mode = "final"
         self.component.set_status("awaiting_detection_confirmation", "Check detection.")
         self.assertFalse(self.component.prompt_open)
-        # ...and even the final review is suppressed by an explicit remote override.
-        self.component.suppress_prompt = True
+        self.component.server.send_event.reset_mock()
         self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
-        self.assertFalse(self.component.prompt_open)
-        events = [str(call.args) for call in self.component.server.send_event.call_args_list]
-        self.assertTrue(any("Review:" in event for event in events))
+        self.assertTrue(self.prompt_shown())
+
+    async def test_prompt_mode_detection_approval_pops_only_detection_gates(self):
+        self.component.prompt_mode = "detection_approval"
+        self.component.set_status("awaiting_detection_confirmation", "Approve the correction.")
+        self.assertTrue(self.prompt_shown())
+        self.component.server.send_event.reset_mock()
+        self.component.set_status("awaiting_confirmation", "Review the nozzles before accepting.")
+        self.assertFalse(self.prompt_shown())
+        self.component.server.send_event.reset_mock()
+        self.component.set_status("awaiting_center_confirmation", "Approve the result.")
+        self.assertFalse(self.prompt_shown())
+
+    async def test_session_param_overrides_prompt_mode_mid_run(self):
+        # A remote macro can flip the mode while a run is waiting at a gate.
+        self.component.prompt_mode = "always"
+        self.component.remote_set_param(prompt_mode="detection_approval")
+        self.component.set_status("awaiting_detection_confirmation", "Approve the correction.")
+        self.assertTrue(self.prompt_shown())
+        self.component.server.send_event.reset_mock()
+        self.component.set_status("awaiting_confirmation", "Review the nozzles.")
+        self.assertFalse(self.prompt_shown())
+        self.component.remote_set_param(prompt_mode="always")
+        self.component.set_status("awaiting_confirmation", "Review the nozzles.")
+        self.assertTrue(self.prompt_shown())
 
     async def test_prompt_mode_final_pops_the_final_review(self):
         self.component.prompt_mode = "final"
