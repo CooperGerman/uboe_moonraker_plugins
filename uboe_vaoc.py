@@ -244,7 +244,9 @@ class UboeVaoc:
         self.review_url = config.get("review_url", "/server/uboe_vaoc/review").replace("\n", "").replace("\r", "")
         self.prompt_mode = config.get("prompt_mode", "auto")
         if self.prompt_mode not in ("auto", "always"):
-            raise config.error("prompt_mode must be auto or always")
+            raise config.error(
+                f"prompt_mode must be auto or always (got '{self.prompt_mode}'; "
+                "use 'always' rather than a boolean)")
         self.worker = pathlib.Path(__file__).resolve().parent / "tools" / "vaoc_vision.py"
         self.review_page = pathlib.Path(__file__).resolve().parent / "web" / "vaoc-review.html"
         self.archive = None
