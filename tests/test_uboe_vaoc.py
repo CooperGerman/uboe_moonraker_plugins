@@ -1787,20 +1787,41 @@ class PromptModeTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaisesRegex(module.AlignmentError, "prompt_mode must be"):
             module.validate_prompt_mode("sometimes")
 
-    def test_remote_set_param_validates_and_overrides(self):
+    async def test_remote_set_param_validates_and_overrides(self):
         self.component.prompt_mode = "always"
-        self.component.remote_set_param(prompt_mode="final")
+        self.component.klippy = Mock()
+        self.component.klippy.run_gcode = AsyncMock()
+        self.component.defaults = dict(DEFAULTS)
+        await self.component.remote_set_param(prompt_mode="final")
         self.assertEqual(self.component.effective_prompt_mode(), "final")
-        self.component.remote_set_param(PROMPT_MODE="AUTO")
+        self.assertEqual(self.component.session_params["prompt_mode"], "final")
+        await self.component.remote_set_param(PROMPT_MODE="AUTO")
         self.assertEqual(self.component.effective_prompt_mode(), "auto")
         with self.assertRaisesRegex(module.AlignmentError, "Unknown session parameters"):
-            self.component.remote_set_param(nonsense=1)
+            await self.component.remote_set_param(nonsense=1)
         with self.assertRaisesRegex(module.AlignmentError, "prompt_mode must be"):
-            self.component.remote_set_param(prompt_mode="nope")
+            await self.component.remote_set_param(prompt_mode="nope")
 
-    def test_remote_set_param_requires_a_parameter(self):
-        with self.assertRaisesRegex(module.AlignmentError, "requires at least one"):
-            self.component.remote_set_param()
+    async def test_remote_set_param_coerces_and_applies_numeric_params(self):
+        self.component.klippy = Mock()
+        self.component.klippy.run_gcode = AsyncMock()
+        self.component.defaults = dict(DEFAULTS)
+        await self.component.remote_set_param(REPEATABILITY_MM="0.02", ALLOW_UNVERIFIED_MOTION="true")
+        self.assertEqual(self.component.session_params["repeatability_mm"], 0.02)
+        self.assertIs(self.component.session_params["allow_unverified_motion"], True)
+        # session params feed the run options; per-call overrides win
+        options = module.parse_settings(
+            self.component.defaults, {**self.component.session_params, "repeatability_mm": 0.03})
+        self.assertEqual(options["repeatability_mm"], 0.03)
+        self.assertIs(options["allow_unverified_motion"], True)
+
+    async def test_remote_set_param_without_args_lists_parameters(self):
+        self.component.klippy = Mock()
+        self.component.klippy.run_gcode = AsyncMock()
+        self.component.defaults = dict(DEFAULTS)
+        await self.component.remote_set_param()
+        commands = [call.args[0] for call in self.component.klippy.run_gcode.call_args_list]
+        self.assertTrue(any("prompt_mode" in command for command in commands))
 
     async def test_prompt_mode_final_suppresses_intermediate_prompts_only(self):
         # final mode must NOT pop for intermediate gates but pops the final review.
@@ -1825,13 +1846,16 @@ class PromptModeTests(unittest.IsolatedAsyncioTestCase):
     async def test_session_param_overrides_prompt_mode_mid_run(self):
         # A remote macro can flip the mode while a run is waiting at a gate.
         self.component.prompt_mode = "always"
-        self.component.remote_set_param(prompt_mode="detection_approval")
+        self.component.klippy = Mock()
+        self.component.klippy.run_gcode = AsyncMock()
+        self.component.defaults = dict(DEFAULTS)
+        await self.component.remote_set_param(prompt_mode="detection_approval")
         self.component.set_status("awaiting_detection_confirmation", "Approve the correction.")
         self.assertTrue(self.prompt_shown())
         self.component.server.send_event.reset_mock()
         self.component.set_status("awaiting_confirmation", "Review the nozzles.")
         self.assertFalse(self.prompt_shown())
-        self.component.remote_set_param(prompt_mode="always")
+        await self.component.remote_set_param(prompt_mode="always")
         self.component.set_status("awaiting_confirmation", "Review the nozzles.")
         self.assertTrue(self.prompt_shown())
 

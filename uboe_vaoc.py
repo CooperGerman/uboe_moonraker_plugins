@@ -91,6 +91,16 @@ PROMPT_STATES: dict[str, set[str]] = {
 PROMPT_MODES = ("auto", "always", "final", "detection_approval")
 
 
+# Session parameters accepted by the uboe_vaoc_set_param remote method.
+# They are validated with the same rules as run options and merged under
+# per-call overrides by start().
+SESSION_PARAM_NAMES = frozenset({
+    "prompt_mode", "allow_unverified_motion", "repeatability_mm",
+    "outer_diameter_mm", "max_hole_offset_mm", "pixel_to_xy",
+    "image_width", "image_height",
+})
+
+
 def validate_prompt_mode(mode: Any) -> str:
     """Validate and normalize a prompt_mode value from config or a remote call."""
     if not isinstance(mode, str) or mode.lower() not in PROMPT_MODES:
@@ -400,7 +410,6 @@ class UboeVaoc:
         uboe_vaoc_set_param wins over the configured prompt_mode."""
         override = self.session_params.get("prompt_mode")
         return validate_prompt_mode(override) if override else self.prompt_mode
-
     def should_prompt(self, state: str) -> bool:
         """Decide whether a state raises a Mainsail prompt.
 
@@ -644,20 +653,32 @@ class UboeVaoc:
         except AlignmentError as exc:
             raise config.error(str(exc)) from exc
 
-    def remote_set_param(self, **params: Any):
+    async def remote_set_param(self, **params: Any):
         """Remote method: apply session parameter overrides from a Klipper
-        macro (uboe_vaoc_set_param). Only prompt_mode is currently supported;
-        overrides persist until changed again or until the next run starts."""
+        macro (uboe_vaoc_set_param). Accepted names are SESSION_PARAM_NAMES;
+        values are validated and coerced through parse_settings exactly like
+        run options, then persist until changed again. Call with no arguments
+        to echo the accepted parameter names to the console."""
         if not params:
-            raise AlignmentError("uboe_vaoc_set_param requires at least one parameter")
-        normalized = {str(key).lower(): value for key, value in params.items()}
-        unknown = set(normalized) - {"prompt_mode"}
+            await log_to_console(
+                self.klippy,
+                "Allowed session parameters: " + ", ".join(sorted(SESSION_PARAM_NAMES)),
+                reason="VAOC session")
+            return
+        unknown = {str(key).lower() for key in params} - SESSION_PARAM_NAMES
         if unknown:
             raise AlignmentError(
                 f"Unknown session parameters: {', '.join(sorted(unknown))}")
-        if "prompt_mode" in normalized:
-            self.session_params["prompt_mode"] = validate_prompt_mode(normalized["prompt_mode"])
-            logging.info("VAOC session prompt_mode set to %s", self.session_params["prompt_mode"])
+        for raw_key, value in params.items():
+            key = str(raw_key).lower()
+            if key == "prompt_mode":
+                self.session_params[key] = validate_prompt_mode(value)
+            else:
+                coerced = parse_settings(self.defaults, {key: value})
+                self.session_params[key] = coerced[key]
+            await log_to_console(
+                self.klippy, f"session parameter set: {key} = {self.session_params[key]!r}",
+                reason="VAOC session")
 
     async def api_start(self, request: WebRequest):
         args = dict(request.get_args())
@@ -1047,7 +1068,10 @@ class UboeVaoc:
             raise AlignmentError("An interrupted VAOC run must be restored first")
         if mode not in ("start", "align"):
             raise AlignmentError("mode must be start or align")
-        options = parse_settings(self.defaults, overrides)
+        # Session parameters act as defaults; per-call overrides win over them.
+        session = {k: v for k, v in self.session_params.items() if k != "prompt_mode"}
+        merged = {**self.defaults, **session, **overrides}
+        options = parse_settings(self.defaults, merged)
         self.status = {"state": "starting", "message": "Checking printer", "mode": mode,
                    "full_auto": options["full_auto"]}
         self.reset_run_stats()
