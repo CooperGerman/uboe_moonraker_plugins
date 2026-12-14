@@ -574,13 +574,13 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         await self.component.api_calibrate(request)
         self.component.start_calibration.assert_called_once_with("0.5", None)
 
-    async def test_calibration_accepts_two_mm_but_rejects_larger_jogs(self):
+    async def test_calibration_accepts_four_mm_but_rejects_larger_jogs(self):
         self.component.run_calibration = AsyncMock()
-        self.component.start_calibration(2.0, False)
+        self.component.start_calibration(3.0, False)
         await self.component.task
-        self.component.run_calibration.assert_awaited_once_with(2.0, False)
-        with self.assertRaisesRegex(module.AlignmentError, "between 0.1 and 2 mm"):
-            self.component.start_calibration(2.001, False)
+        self.component.run_calibration.assert_awaited_once_with(3.0, False)
+        with self.assertRaisesRegex(module.AlignmentError, "between 0.1 and 4 mm"):
+            self.component.start_calibration(4.001, False)
 
     async def test_enabled_review_iframe_suppresses_automatic_prompt_but_not_explicit_show(self):
         webcam = types.SimpleNamespace(enabled=True, service="iframe", stream_url="/server/uboe_vaoc/review")

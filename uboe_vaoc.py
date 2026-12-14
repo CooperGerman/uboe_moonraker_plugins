@@ -731,7 +731,7 @@ class UboeVaoc:
             unknown = set(args) - {"jog_mm", "allow_unverified_motion"}
             if unknown:
                 raise AlignmentError(f"Unknown calibration settings: {', '.join(sorted(unknown))}")
-            self.start_calibration(args.get("jog_mm", 0.5), args.get("allow_unverified_motion"))
+            self.start_calibration(args.get("jog_mm", 3), args.get("allow_unverified_motion"))
         except (AlignmentError, TypeError, ValueError) as exc:
             raise self.server.error(str(exc), 400) from exc
         return self.status
@@ -848,7 +848,7 @@ class UboeVaoc:
         already-open VAOC session."""
         self._remote("align", overrides)
 
-    def remote_calibrate(self, jog_mm: float = 0.5, allow_unverified_motion: bool | str | None = None):
+    def remote_calibrate(self, jog_mm: float = 3, allow_unverified_motion: bool | str | None = None):
         try:
             self.start_calibration(jog_mm, allow_unverified_motion)
         except (AlignmentError, TypeError, ValueError) as exc:
@@ -868,8 +868,8 @@ class UboeVaoc:
             distance = float(jog_mm)
         except (TypeError, ValueError) as exc:
             raise AlignmentError("Calibration jog distance must be numeric") from exc
-        if not math.isfinite(distance) or not 0.1 <= distance <= 2:
-            raise AlignmentError("Calibration jog distance must be between 0.1 and 2 mm")
+        if not math.isfinite(distance) or not 0.1 <= distance <= 4:
+            raise AlignmentError("Calibration jog distance must be between 0.1 and 4 mm")
         allow_auto = (self.defaults["allow_unverified_motion"] if allow_unverified_motion is None
                       else allow_unverified_motion)
         if isinstance(allow_auto, str):
@@ -981,13 +981,13 @@ class UboeVaoc:
                            x_sample["machine_xy"][1] - origin_xy[1]]
                 y_delta = [y_sample["machine_xy"][0] - origin_xy[0],
                            y_sample["machine_xy"][1] - origin_xy[1]]
-                if (not 0.1 <= x_delta[0] <= 2 or abs(x_delta[1]) > 0.05
-                    or not 0.1 <= y_delta[1] <= 2 or abs(y_delta[0]) > 0.05):
+                if (not 0.1 <= x_delta[0] <= 4 or abs(x_delta[1]) > 0.05
+                    or not 0.1 <= y_delta[1] <= 4 or abs(y_delta[0]) > 0.05):
                     raise AlignmentError("Calibration samples must be positive, axis-aligned X and Y jogs")
                 x_distance = math.dist(origin_xy, x_sample["machine_xy"])
                 y_distance = math.dist(origin_xy, y_sample["machine_xy"])
-                if not 0.1 <= x_distance <= 2 or not 0.1 <= y_distance <= 2:
-                    raise AlignmentError("Measured calibration jogs must each be between 0.1 and 2 mm")
+                if not 0.1 <= x_distance <= 4 or not 0.1 <= y_distance <= 4:
+                    raise AlignmentError("Measured calibration jogs must each be between 0.1 and 4 mm")
                 pixels_per_mm = (
                     math.dist(origin_center, x_sample["center"]) / x_distance
                     + math.dist(origin_center, y_sample["center"]) / y_distance
@@ -1060,7 +1060,7 @@ class UboeVaoc:
                     position = status["gcode_move"]["gcode_position"]
                     dx, dy = origin_xy[0] - position[0], origin_xy[1] - position[1]
                     if math.hypot(dx, dy) > 0.02:
-                        if abs(dx) > 2 or abs(dy) > 2:
+                        if abs(dx) > 4 or abs(dy) > 4:
                             raise AlignmentError("Cannot safely return automatic calibration jog to origin")
                         await self.run_calibration_jog(dx, dy)
                 except Exception as exc:
