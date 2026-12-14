@@ -846,6 +846,7 @@ class UboeVaoc:
     def remote_align(self, **overrides: Any):
         """Remote method: launch an automatic run in ``align`` mode inside an
         already-open VAOC session."""
+        logging.info("[remote_align] called with overrides: %s", overrides)
         self._remote("align", overrides)
 
     def remote_calibrate(self, jog_mm: float = 3, allow_unverified_motion: bool | str | None = None):
