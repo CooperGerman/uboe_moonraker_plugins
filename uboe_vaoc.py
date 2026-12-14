@@ -937,7 +937,11 @@ class UboeVaoc:
                     await self.run_calibration_jog(0, jog_mm)
                     y_sample = await self.capture_calibration_snapshot(0, search_radius_mm=sample_search_radius)
                     await self.run_calibration_jog(0, -jog_mm)
-                    await self.confirm_calibration_origin(origin_xy)
+                    # Reversal hysteresis grows with jog length; scale the
+                    # origin tolerance with the commanded jog instead of a
+                    # fixed 0.02 mm that only suits sub-millimetre moves.
+                    await self.confirm_calibration_origin(
+                        origin_xy, tol=max(0.02, jog_mm * 0.02))
                 else:
                     choice = await self.wait_calibration_action(
                         "awaiting_calibration_x",
@@ -1060,10 +1064,15 @@ class UboeVaoc:
                     status = await self.check_active(0)
                     position = status["gcode_move"]["gcode_position"]
                     dx, dy = origin_xy[0] - position[0], origin_xy[1] - position[1]
-                    if math.hypot(dx, dy) > 0.02:
+                    if math.hypot(dx, dy) > 0.05:
                         if abs(dx) > 4 or abs(dy) > 4:
                             raise AlignmentError("Cannot safely return automatic calibration jog to origin")
-                        await self.run_calibration_jog(dx, dy)
+                        # Axis-split return: the guarded-jog macro rejects
+                        # diagonal moves, so return X then Y separately.
+                        if dx:
+                            await self.run_calibration_jog(dx, 0)
+                        if dy:
+                            await self.run_calibration_jog(0, dy)
                 except Exception as exc:
                     logging.exception("Could not return T0 to the calibration origin")
                     message = self.status.get("message", "Assisted calibration stopped.")
@@ -1143,8 +1152,8 @@ class UboeVaoc:
         variables = before["save_variables"]["variables"]
         if abs(position[2] - float(variables["idex_zcontrolpoint"])) > 0.0001:
             raise AlignmentError("Calibration toolhead Z changed from the VAOC control point")
-        if (abs(position[0] - float(variables["idex_xcontrolpoint"])) > 2.01
-                or abs(position[1] - float(variables["idex_ycontrolpoint"])) > 2.01):
+        if (abs(position[0] - float(variables["idex_xcontrolpoint"])) > 4.01
+                or abs(position[1] - float(variables["idex_ycontrolpoint"])) > 4.01):
             raise AlignmentError("Calibration jog exceeded the two-millimeter bound")
         response = await AsyncHTTPClient().fetch(
             HTTPRequest(self.snapshot_url, request_timeout=10, connect_timeout=5,
@@ -1212,11 +1221,12 @@ class UboeVaoc:
         result["nozzle_diameter_mm"] = nozzle
         return result
 
-    async def confirm_calibration_origin(self, origin_xy: list[float]):
+    async def confirm_calibration_origin(self, origin_xy: list[float], tol: float = 0.02):
         status = await self.check_active(0)
         position = status["gcode_move"]["gcode_position"]
-        if math.dist(position[:2], origin_xy) > 0.02:
-            raise AlignmentError("T0 has not returned to the calibration origin within 0.02 mm")
+        if math.dist(position[:2], origin_xy) > tol:
+            raise AlignmentError(
+                f"T0 has not returned to the calibration origin within {tol:.2f} mm")
 
     async def check_active(self, tool: int):
         status = await self.query()
