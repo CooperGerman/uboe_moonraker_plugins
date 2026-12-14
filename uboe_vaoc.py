@@ -937,11 +937,13 @@ class UboeVaoc:
                     await self.run_calibration_jog(0, jog_mm)
                     y_sample = await self.capture_calibration_snapshot(0, search_radius_mm=sample_search_radius)
                     await self.run_calibration_jog(0, -jog_mm)
-                    # Reversal hysteresis grows with jog length; scale the
-                    # origin tolerance with the commanded jog instead of a
-                    # fixed 0.02 mm that only suits sub-millimetre moves.
+                    # Verify each axis return optically: gcode position is
+                    # commanded, not achieved, so a lost/slipping return at
+                    # larger jogs is invisible to confirm_calibration_origin
+                    # but corrupts the pixel_to_xy solve.
                     await self.confirm_calibration_origin(
-                        origin_xy, tol=max(0.02, jog_mm * 0.02))
+                        origin_xy, tol=max(0.02, jog_mm * 0.02),
+                        origin_center_px=origin_center, provisional_ppm=provisional_ppm)
                 else:
                     choice = await self.wait_calibration_action(
                         "awaiting_calibration_x",
@@ -1221,12 +1223,31 @@ class UboeVaoc:
         result["nozzle_diameter_mm"] = nozzle
         return result
 
-    async def confirm_calibration_origin(self, origin_xy: list[float], tol: float = 0.02):
+    async def confirm_calibration_origin(self, origin_xy: list[float], tol: float = 0.02,
+                                         origin_center_px: list[float] | None = None,
+                                         provisional_ppm: float | None = None):
+        """Verify the toolhead physically returned to the calibration origin.
+
+        The gcode-position check catches commanded-vs-expected mismatches;
+        when an optical reference is supplied, a post-Y-return snapshot
+        verifies the nozzle hole is actually back at the origin's image
+        position — detecting mechanical slip that gcode cannot see.
+        """
         status = await self.check_active(0)
         position = status["gcode_move"]["gcode_position"]
         if math.dist(position[:2], origin_xy) > tol:
             raise AlignmentError(
                 f"T0 has not returned to the calibration origin within {tol:.2f} mm")
+        if origin_center_px is None:
+            return
+        optical = await self.capture_calibration_snapshot(0)
+        dx_mm = (optical["center"][0] - origin_center_px[0]) / provisional_ppm
+        dy_mm = (optical["center"][1] - origin_center_px[1]) / provisional_ppm
+        if math.hypot(dx_mm, dy_mm) > tol:
+            raise AlignmentError(
+                f"T0 did not mechanically return to the calibration origin after the Y jog "
+                f"(optical residual {math.hypot(dx_mm, dy_mm):.3f} mm exceeds {tol:.2f} mm). "
+                "Reduce the calibration jog or check T0 carriage/belt for slip.")
 
     async def check_active(self, tool: int):
         status = await self.query()
