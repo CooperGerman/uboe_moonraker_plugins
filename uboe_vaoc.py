@@ -40,6 +40,10 @@ class AlignmentError(Exception):
 # mode before the run breaks out to operator intervention.
 FULL_AUTO_DETECTION_RETRIES = 3
 
+# How many times a full-auto run recaptures on a fallback detection that
+# fails validation before escalating (see capture()).
+FULL_AUTO_FALLBACK_RETRIES = 3
+
 
 # Single source of truth for actions accepted per automation state. The API,
 # remote methods and prompts all consult this table so they cannot drift apart.
@@ -1247,6 +1251,7 @@ class UboeVaoc:
         sample = 1
         attempt = 0
         ring_recaptures = 0
+        fallback_rejections = 0
         while sample <= 3:
             self.check_abort()
             attempt += 1
@@ -1304,18 +1309,29 @@ class UboeVaoc:
                 await self.archive.store(response.body, annotation)
                 self.bump("archived_snapshots")
             if options["full_auto"]:
+                # A fallback detection that fails full-auto validation is
+                # retried automatically: fresh frames usually clear glare or
+                # lighting glitches.  Only a sustained failure escalates as
+                # a DetectionError, which feeds the run-level retry budget
+                # and finally the operator.
                 try:
                     validate_full_auto_detection(result, nozzle, allow_reviewable_fallback=True)
                 except DetectionError as exc:
+                    fallback_rejections += 1
+                    if fallback_rejections < FULL_AUTO_FALLBACK_RETRIES:
+                        self.bump("auto_retries")
+                        self.set_status(
+                            "running",
+                            f"T{tool} fallback detection rejected ({exc}); "
+                            f"recapturing ({fallback_rejections}/{FULL_AUTO_FALLBACK_RETRIES}).",
+                            images={})
+                        await asyncio.sleep(0.25)
+                        continue
                     self.bump("detection_failures")
                     self.status["images"] = {f"T{tool}": result.get("preview")}
-                    raise DetectionError(f"T{tool}: {exc}") from exc
-            if options["full_auto"]:
-                try:
-                    validate_full_auto_detection(result, nozzle, allow_reviewable_fallback=True)
-                except DetectionError as exc:
-                    self.status["images"] = {f"T{tool}": result.get("preview")}
-                    raise DetectionError(f"T{tool}: {exc}") from exc
+                    raise DetectionError(
+                        f"T{tool}: {exc} Fallback validation failed "
+                        f"{FULL_AUTO_FALLBACK_RETRIES} times.") from exc
             if (result["width"], result["height"]) != (options["image_width"], options["image_height"]):
                 raise AlignmentError("Snapshot resolution differs from the calibrated resolution")
             current = await self.check_active(tool)

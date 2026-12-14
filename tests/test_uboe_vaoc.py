@@ -1209,6 +1209,46 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(http.fetch.await_count, 3)
         self.assertIn("accepted automatically", self.component.status["message"])
 
+    async def test_full_auto_rejected_fallback_recaptures_before_escalating(self):
+        """A fallback failing full-auto validation is recaptured up to
+        FULL_AUTO_FALLBACK_RETRIES times; only then it escalates."""
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        bad = {
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "saturated_color",
+            "edge_support": 0.3,  # below full-auto threshold -> rejected
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        }
+        good = {**bad, "edge_support": 0.9}
+        self.component.vision = AsyncMock(side_effect=[bad, bad, good, good, good, good])
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            _, result, _ = await self.component.capture(0, options)
+        self.assertEqual(result["center"], [480, 400])
+        self.assertNotEqual(self.component.status["state"], "awaiting_fallback_confirmation")
+        self.assertEqual(self.component.current_run_stats()["auto_retries"], 2)
+        self.assertIn("accepted automatically", self.component.status["message"])
+
+    async def test_full_auto_sustained_fallback_rejection_raises_detection_error(self):
+        """After the retry budget, an invalid fallback escalates to a
+        DetectionError (which feeds the run-level retry budget)."""
+        response = Mock(body=b"snapshot")
+        http = Mock(fetch=AsyncMock(return_value=response))
+        bad = {
+            "center": [480, 400], "width": 960, "height": 800, "preview": "image",
+            "outer": [480, 400, 200], "outer_method": "saturated_color",
+            "edge_support": 0.3,
+            "nozzle_diameter_candidates_mm": [0.39, 0.41],
+        }
+        self.component.vision = AsyncMock(side_effect=[bad] * 12)
+        options = module.parse_settings(DEFAULTS, {"full_auto": True, "allow_unverified_motion": True})
+        with patch.object(module, "AsyncHTTPClient", return_value=http), \
+                patch.object(module.asyncio, "sleep", new_callable=AsyncMock):
+            with self.assertRaisesRegex(module.DetectionError, "Fallback validation failed"):
+                await self.component.capture(0, options)
+
     async def test_fallback_retry_recaptures_without_moving(self):
         response = Mock(body=b"snapshot")
         http = Mock(fetch=AsyncMock(return_value=response))
@@ -1321,7 +1361,9 @@ class AlignmentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(module.DetectionError, "insufficient edge support"):
                 await self.component.capture(0, options)
         self.assertNotEqual(self.component.status["state"], "awaiting_fallback_confirmation")
-        self.assertEqual(http.fetch.await_count, 1)
+        # The invalid fallback is recaptured up to FULL_AUTO_FALLBACK_RETRIES
+        # times before the validation failure escalates.
+        self.assertEqual(http.fetch.await_count, module.FULL_AUTO_FALLBACK_RETRIES)
 
     async def test_fallback_review_can_abort_before_further_captures(self):
         http = Mock(fetch=AsyncMock(return_value=Mock(body=b"snapshot")))
