@@ -21,6 +21,24 @@ set -e
 
 MOONRAKER_DIR="${HOME}/moonraker/moonraker"
 SCRIPT_DIR="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
+VAOC_PATH_CONFIG="${HOME}/.config/uboe-moonraker-plugins/vaoc-config-path"
+VAOC_CONFIG_PATH="${HOME}/printer_data/config/uboe_vaoc.cfg"
+if [ ! -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg" ]; then
+	echo "Error: VAOC config template is missing from ${SCRIPT_DIR}/config" >&2
+	exit 1
+fi
+if [ -f "${VAOC_PATH_CONFIG}" ]; then
+	mapfile -t vaoc_paths < "${VAOC_PATH_CONFIG}"
+	if [ "${#vaoc_paths[@]}" -ne 1 ] || [[ "${vaoc_paths[0]}" != /* ]]; then
+		echo "Error: ${VAOC_PATH_CONFIG} must contain one absolute destination path" >&2
+		exit 1
+	fi
+	VAOC_CONFIG_PATH="${vaoc_paths[0]}"
+fi
+if [ ! -d "$(dirname "${VAOC_CONFIG_PATH}")" ]; then
+	echo "Error: VAOC config destination directory does not exist: $(dirname "${VAOC_CONFIG_PATH}")" >&2
+	exit 1
+fi
 
 echo "Linking .py files from ${SCRIPT_DIR} to ${MOONRAKER_DIR}/components"
 
