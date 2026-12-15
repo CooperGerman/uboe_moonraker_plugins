@@ -116,6 +116,17 @@ if [ -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg" ]; then
     fi
 fi
 
+# Create/refresh the dedicated VAOC vision venv used by `vision_python`
+# (holds OpenCV/numpy for tools/vaoc_vision.py, isolated from Moonraker's venv).
+VAOC_VISION_ENV="${UBOE_VAOC_VISION_ENV:-${HOME}/vaoc-vision-env}"
+if [ ! -x "${VAOC_VISION_ENV}/bin/python" ]; then
+    python3 -m venv "${VAOC_VISION_ENV}"
+    echo "Created venv: ${VAOC_VISION_ENV}"
+fi
+if [ -f "${SCRIPT_DIR}/requirements-vision.txt" ]; then
+    "${VAOC_VISION_ENV}/bin/pip" install -r "${SCRIPT_DIR}/requirements-vision.txt"
+fi
+
 # activate moonraker venv and install requirements.txt
 if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
     "${HOME}/moonraker-env/bin/pip" install -r "${SCRIPT_DIR}/requirements.txt"
