@@ -10,6 +10,7 @@ import logging
 import os
 import pathlib
 import re
+import shutil
 import stat
 import urllib.error
 import urllib.parse
@@ -29,10 +30,12 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 class SnapshotArchive:
-    def __init__(self, directory: pathlib.Path, credentials: pathlib.Path | None = None):
+    def __init__(self, directory: pathlib.Path, credentials: pathlib.Path | None = None,
+                 prune_uploaded: bool = True):
         self.directory = directory.expanduser()
         self.credentials = credentials.expanduser() if credentials is not None else None
         self.backend = "nextcloud" if self.credentials is not None else "local"
+        self.prune_uploaded = prune_uploaded and self.backend == "nextcloud"
         self.error: str | None = None
         self.pending = 0
         self.incomplete = 0
@@ -155,6 +158,10 @@ class SnapshotArchive:
                     if hashlib.sha256(response.read()).digest() != hashlib.sha256(body).digest():
                         raise ArchiveError("Nextcloud snapshot checksum mismatch")
             self._write(directory / "uploaded", b"verified\n")
+            if self.prune_uploaded:
+                # The upload was verified by reading it back and comparing
+                # checksums, so the local copy is no longer needed.
+                shutil.rmtree(directory, ignore_errors=True)
 
     async def _run(self):
         while True:

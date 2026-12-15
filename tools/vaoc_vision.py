@@ -14,6 +14,10 @@ class AmbiguousCircleError(ValueError):
     pass
 
 
+class OuterNotFoundError(ValueError):
+    pass
+
+
 def decode_image(data):
     image = cv2.imdecode(
         np.frombuffer(base64.b64decode(data, validate=True), dtype=np.uint8),
@@ -33,15 +37,17 @@ def edge_support(edges, circle):
     return float(np.count_nonzero(edges[ys[valid], xs[valid]])) / len(angles)
 
 
-def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
+def choose_circle(gray, radius, center, search_radius, label, min_support=0.60, targeted=False,
+                  proposal_threshold=None):
     blurred = cv2.GaussianBlur(gray, (5, 5), 1.0)
     edges = cv2.Canny(blurred, 50, 140)
     edges = cv2.dilate(edges, np.ones((3, 3), dtype=np.uint8))
     circles = cv2.HoughCircles(
         blurred, cv2.HOUGH_GRADIENT, dp=1, minDist=max(radius * 0.6, 8),
-        param1=100, param2=max(12, min(35, radius * 0.35)),
-        minRadius=max(3, int(radius * 0.75)),
-        maxRadius=max(4, int(radius * 1.25)),
+        param1=100, param2=max(12, min(proposal_threshold if proposal_threshold is not None
+                           else 25 if targeted else 35, radius * 0.35)),
+        minRadius=max(3, int(radius * (0.85 if targeted else 0.75))),
+        maxRadius=max(4, int(radius * (1.15 if targeted else 1.25))),
     )
     candidates = []
     if circles is not None:
@@ -80,10 +86,9 @@ def choose_circle(gray, radius, center, search_radius, label, min_support=0.60):
     return candidates[0]
 
 
-def choose_red_outer(image, radius, center, search_radius):
+def choose_saturated_outer(image, radius, center, search_radius):
     hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, (0, 65, 65), (12, 255, 255))
-    mask |= cv2.inRange(hsv, (170, 65, 65), (179, 255, 255))
+    mask = cv2.inRange(hsv, (0, 65, 65), (179, 255, 255))
     size = max(3, round(radius * 0.035)) | 1
     mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((size, size), dtype=np.uint8))
     contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
@@ -91,14 +96,19 @@ def choose_red_outer(image, radius, center, search_radius):
     candidates = []
     for contour in contours:
         (x, y), r = cv2.minEnclosingCircle(contour)
+        area = cv2.contourArea(contour)
+        perimeter = cv2.arcLength(contour, True)
         if (not radius * 0.85 <= r <= radius * 1.15
                 or math.hypot(x - center[0], y - center[1]) > search_radius
                 or x - r < 0 or y - r < 0 or x + r >= width or y + r >= height
-                or cv2.contourArea(contour) < 0.15 * math.pi * r * r):
+                or area < 0.15 * math.pi * r * r
+                or perimeter <= 0 or 4 * math.pi * area / (perimeter * perimeter) < 0.45):
             continue
         candidates.append((x, y, r))
+    if not candidates:
+        raise ValueError("No sufficiently circular colored outer nozzle ring found")
     if len(candidates) != 1:
-        raise ValueError("No unique red outer nozzle ring found")
+        raise AmbiguousCircleError("Ambiguous colored outer nozzle rings found")
     return (0.55, *candidates[0])
 
 
@@ -192,10 +202,29 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
     try:
         outer = choose_circle(gray, outer_radius, center, outer_search,
                               "outer nozzle", min_support=0.55)
+        outer_method = "circle"
     except AmbiguousCircleError:
         raise
     except ValueError:
-        outer = choose_red_outer(small, outer_radius, center, outer_search)
+        for threshold in (25, 20):
+            try:
+                outer = choose_circle(gray, outer_radius, center, outer_search,
+                                      "outer nozzle", min_support=0.55, targeted=True,
+                                      proposal_threshold=threshold)
+                outer_method = "targeted_circle"
+                break
+            except AmbiguousCircleError:
+                raise
+            except ValueError:
+                continue
+        else:
+            try:
+                outer = choose_saturated_outer(small, outer_radius, center, outer_search)
+            except AmbiguousCircleError:
+                raise
+            except ValueError as exc:
+                raise OuterNotFoundError("No sufficiently supported outer ring found by edge or color searches") from exc
+            outer_method = "saturated_color"
     _, ox, oy, outer_r = outer
     ox, oy, outer_r = ox / scale, oy / scale, outer_r / scale
     radius = nozzle_diameter * pixels_per_mm / 2
@@ -221,11 +250,68 @@ def detect(image, pixels_per_mm, outer_diameter, nozzle_diameter, max_hole_offse
         "center": [x + x0, y + y0],
         "radius": r,
         "outer": [ox, oy, outer_r],
+        "outer_method": outer_method,
+        "edge_support": hole[0],
+        "nozzle_diameter_candidates_mm": [2 * hole[3] / pixels_per_mm, 2 * r / pixels_per_mm],
+        "requires_confirmation": True,
+        "width": width,
+        "height": height,
+    }
+
+
+def detect_calibration_hole(image, pixels_per_mm, nozzle_diameter, search_radius_mm=1.5):
+    height, width = image.shape[:2]
+    gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY)
+    if float(gray.std()) < 8:
+        raise ValueError("Camera image has insufficient contrast")
+    radius = nozzle_diameter * pixels_per_mm / 2
+    center = (width / 2, height / 2)
+    search_radius = search_radius_mm * pixels_per_mm
+    hole = choose_partial_hole(gray, radius, center, search_radius)
+    _, x, y, refined_radius = choose_radial_hole(gray, radius, hole[1:3], center, search_radius)
+    if math.hypot(x - hole[1], y - hole[2]) > radius:
+        raise ValueError("Nozzle hole localization methods disagree")
+    return {
+        "center": [x, y],
+        "radius": refined_radius,
         "edge_support": hole[0],
         "requires_confirmation": True,
         "width": width,
         "height": height,
     }
+
+
+def calibration_display_point(pixel_to_xy, reference, point, size=960, scale=70):
+    a, b, c, d = pixel_to_xy
+    dx, dy = point[0] - reference[0], point[1] - reference[1]
+    machine_x = a * dx + b * dy
+    machine_y = c * dx + d * dy
+    return (round(size / 2 + scale * machine_x),
+            round(size / 2 - scale * machine_y))
+
+
+def calibration_preview(image, pixel_to_xy, reference, point, hole_diameter_mm,
+                        outer_diameter_mm, size=960):
+    a, b, c, d = pixel_to_xy
+    scale = min(70, (size - 48) / max(outer_diameter_mm, 1))
+    cx, cy = reference
+    transform = np.array([
+        [scale * a, scale * b, size / 2 - scale * (a * cx + b * cy)],
+        [-scale * c, -scale * d, size / 2 + scale * (c * cx + d * cy)],
+    ], dtype=np.float64)
+    aligned = cv2.warpAffine(
+        image, transform, (size, size), flags=cv2.INTER_LINEAR,
+        borderMode=cv2.BORDER_CONSTANT, borderValue=(23, 25, 28),
+    )
+    px, py = calibration_display_point(pixel_to_xy, reference, point, size, scale)
+    radius = max(3, round(hole_diameter_mm * scale / 2))
+    cv2.line(aligned, (size // 2, 0), (size // 2, size - 1), (255, 255, 255), 1)
+    cv2.line(aligned, (0, size // 2), (size - 1, size // 2), (255, 255, 255), 1)
+    cv2.circle(aligned, (px, py), radius, (0, 255, 0), 2)
+    ok, encoded = cv2.imencode(".jpg", aligned, [cv2.IMWRITE_JPEG_QUALITY, 85])
+    if not ok:
+        raise ValueError("Could not encode axis-aligned calibration preview")
+    return base64.b64encode(encoded).decode("ascii")
 
 
 def preview(image, detection=None, target=None, crop_half=None):
@@ -242,9 +328,10 @@ def preview(image, detection=None, target=None, crop_half=None):
     if detection:
         center = (round((detection["center"][0] - x0) * scale),
                   round((detection["center"][1] - y0) * scale))
-        outer = detection["outer"]
-        cv2.circle(preview_image, (round((outer[0] - x0) * scale), round((outer[1] - y0) * scale)),
-                   round(outer[2] * scale), (0, 180, 255), 2)
+        outer = detection.get("outer")
+        if outer is not None:
+            cv2.circle(preview_image, (round((outer[0] - x0) * scale), round((outer[1] - y0) * scale)),
+                       round(outer[2] * scale), (0, 180, 255), 2)
         cv2.circle(preview_image, center, max(2, round(detection["radius"] * scale)),
                    (0, 255, 0), 2)
     if target:
@@ -264,9 +351,28 @@ def main():
         try:
             result = detect(image, request["pixels_per_mm"], request["outer_diameter"],
                             request["nozzle_diameter"], request["max_hole_offset_mm"])
+        except OuterNotFoundError as exc:
+            result = {"error": str(exc), "error_code": "outer_not_found"}
         except ValueError as exc:
             result = {"error": str(exc)}
         result["preview"] = preview(image, result if "center" in result else None)
+    elif request["operation"] == "calibration_detect":
+        try:
+            result = detect_calibration_hole(
+                image, request["pixels_per_mm"], request["nozzle_diameter"],
+                request.get("search_radius_mm", 1.5),
+            )
+        except ValueError as exc:
+            result = {"error": str(exc)}
+        result["preview"] = preview(
+            image, result if "center" in result else None,
+            target=(image.shape[1] / 2, image.shape[0] / 2),
+        )
+    elif request["operation"] == "calibration_preview":
+        result = {"preview": calibration_preview(
+            image, request["pixel_to_xy"], request["reference"], request["point"],
+            request["hole_diameter_mm"], request["outer_diameter_mm"],
+        )}
     elif request["operation"] == "preview":
         result = {"preview": preview(image, request.get("detection"), request.get("target"),
                                      request.get("crop_half"))}

@@ -17,9 +17,11 @@ before enabling a component.
 | [Uboe has updates](doc/uboe-has-updates.md) | Check configured repositories and offer updates. |
 | [Automatic VAOC](doc/uboe-vaoc.md) | Experimental, operator-reviewed RatOS nozzle alignment with snapshot archiving. |
 
-**Automatic VAOC is experimental:** every correction and final result requires
-operator review. It is not validated for unattended calibration or printer
-motion.
+**Automatic VAOC is experimental:** the default requires operator review for
+each correction; explicitly enabled full-auto converges autonomously, retrying
+transient detection failures itself, but still demands final approval and
+breaks to the operator when retries are exhausted. Final
+approval is always required. It is not validated for unattended printer motion.
 
 ## Installation and setup
 
@@ -61,7 +63,7 @@ Do not restart services or move the printer during a print.
 ## Future work
 
 - Validate VAOC detection, calibration, repeatability and safety across more
-  nozzles, lighting conditions and machines before considering autonomous
+  nozzles, lighting conditions and machines before relying on autonomous
   corrections.
 - Restore and validate material-compliance checking; the current pre-print
   implementation does not perform it.

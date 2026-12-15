@@ -48,6 +48,12 @@ for f in "${SCRIPT_DIR}"/*.py ; do
 		base=$(basename "$f")
 		rm -f "${MOONRAKER_DIR}/components/${base}"
 		ln -sf "${SCRIPT_DIR}/${base}" "${MOONRAKER_DIR}/components/${base}"
+        cache_pattern="${MOONRAKER_DIR}/components/__pycache__/${base%.py}."*.pyc
+        for cached_file in ${cache_pattern}; do
+            if [ -f "$cached_file" ]; then
+                rm -f "$cached_file"
+            fi
+        done
 		echo "Linked: ${base}"
 		# Add the symlinked file to git's local exclude list to avoid it showing as untracked
 		exclude_entry="moonraker/components/${base}"
@@ -58,17 +64,57 @@ for f in "${SCRIPT_DIR}"/*.py ; do
 	fi
 done
 
-if [ -e "${VAOC_CONFIG_PATH}" ] || [ -L "${VAOC_CONFIG_PATH}" ]; then
-	if [ -L "${VAOC_CONFIG_PATH}" ] && [ "$(readlink -f "${VAOC_CONFIG_PATH}")" = "$(readlink -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg")" ]; then
-		echo "VAOC config already linked: ${VAOC_CONFIG_PATH}"
-	else
-		echo "Warning: preserving existing VAOC config at ${VAOC_CONFIG_PATH}; check it manually for updates" >&2
+# Link the shared uboe_libs package (as a whole folder) so plugins can
+# import helpers via `from ..uboe_libs.<module> import ...`.
+if [ -d "${SCRIPT_DIR}/uboe_libs" ]; then
+	rm -rf "${MOONRAKER_DIR}/components/uboe_libs"
+	ln -sfn "${SCRIPT_DIR}/uboe_libs" "${MOONRAKER_DIR}/components/uboe_libs"
+	echo "Linked: uboe_libs/"
+	rm -rf "${MOONRAKER_DIR}/components/__pycache__/uboe_libs."*
+	exclude_entry="moonraker/components/uboe_libs"
+	if ! grep -qF "${exclude_entry}" "${HOME}/moonraker/.git/info/exclude"; then
+		echo "${exclude_entry}" >> "${HOME}/moonraker/.git/info/exclude"
+		echo "Added to git exclude: ${exclude_entry}"
 	fi
-else
-	ln -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CONFIG_PATH}"
-	echo "Linked VAOC config: ${VAOC_CONFIG_PATH}"
 fi
-echo "Add the VAOC config include to Klipper manually if needed."
+
+# Resolve the VAOC Klipper config directory:
+#   1. UBOE_VAOC_CFG_DIR environment variable
+#   2. ~/.config/uboe-moonraker-plugins/vaoc-config-path (first line)
+#   3. Default: ${HOME}/printer_data/config
+UBOE_CFG_PATH_FILE="${HOME}/.config/uboe-moonraker-plugins/vaoc-config-path"
+VAOC_CFG_DIR="${UBOE_VAOC_CFG_DIR:-}"
+if [ -z "${VAOC_CFG_DIR}" ] && [ -f "${UBOE_CFG_PATH_FILE}" ]; then
+    # The file may hold a directory or the full path to uboe_vaoc.cfg.
+    VAOC_CFG_DIR="$(head -n 1 "${UBOE_CFG_PATH_FILE}" | tr -d '[:space:]')"
+    case "${VAOC_CFG_DIR}" in
+        *.cfg) VAOC_CFG_DIR="$(dirname "${VAOC_CFG_DIR}")" ;;
+    esac
+    echo "Using VAOC config directory from ${UBOE_CFG_PATH_FILE}: ${VAOC_CFG_DIR}"
+fi
+VAOC_CFG_DIR="${VAOC_CFG_DIR:-${HOME}/printer_data/config}"
+
+# Link VAOC Klipper macros at the resolved destination.
+# Regular files are preserved only when they differ from the repository source.
+if [ -f "${SCRIPT_DIR}/config/uboe_vaoc.cfg" ]; then
+    VAOC_CFG_PATH="${VAOC_CFG_DIR}/uboe_vaoc.cfg"
+    mkdir -p "${VAOC_CFG_DIR}"
+    if [ -L "${VAOC_CFG_PATH}" ]; then
+        ln -sfn "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"
+        echo "Linked VAOC Klipper config: ${VAOC_CFG_PATH}"
+    elif [ -e "${VAOC_CFG_PATH}" ]; then
+        if cmp -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"; then
+            rm -f "${VAOC_CFG_PATH}"
+            ln -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"
+            echo "Migrated unchanged Klipper config to symlink: ${VAOC_CFG_PATH}"
+        else
+            echo "Preserved customized Klipper config: ${VAOC_CFG_PATH}"
+        fi
+    else
+        ln -s "${SCRIPT_DIR}/config/uboe_vaoc.cfg" "${VAOC_CFG_PATH}"
+        echo "Linked VAOC Klipper config: ${VAOC_CFG_PATH}"
+    fi
+fi
 
 # activate moonraker venv and install requirements.txt
 if [ -f "${SCRIPT_DIR}/requirements.txt" ]; then
