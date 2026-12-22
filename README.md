@@ -14,7 +14,7 @@ before enabling a component.
 | [Spool change estimator](doc/spool-change-estimator.md) | Report estimated spool changes during a print. |
 | [Uboe metadata](doc/uboe-metadata.md) | Enrich G-code metadata and load extrusion sample points on demand. |
 | [Uboe Extrusion Samples](doc/uboe-extrusion-samples.md) | OrcaSlicer post-process that adds sample points for the spool change estimator. |
-| [Uboe has updates](doc/uboe-has-updates.md) | Check configured repositories and offer updates. |
+| [Uboe updates](doc/uboe-updates.md) | Check configured repositories for updates, report status in the console and offer updates. |
 | [Automatic VAOC](doc/uboe-vaoc.md) | Experimental, operator-reviewed RatOS nozzle alignment with snapshot archiving. |
 
 **Automatic VAOC is experimental:** the default requires operator review for

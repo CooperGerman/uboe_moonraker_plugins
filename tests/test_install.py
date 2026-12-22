@@ -65,6 +65,48 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(destination.resolve(), self.checkout / "config/uboe_vaoc.cfg")
 
+    def test_removes_stale_renamed_component(self):
+        components = self.home / "moonraker/moonraker/components"
+        cache = components / "__pycache__"
+        cache.mkdir()
+        stale_link = components / "uboe_has_updates.py"
+        stale_link.symlink_to(self.home / "missing.py")
+        (cache / "uboe_has_updates.cpython-311.pyc").write_text("", encoding="utf-8")
+        exclude = self.home / "moonraker/.git/info/exclude"
+        exclude.write_text(
+            "moonraker/components/uboe_has_updates.py\nmoonraker/components/keep.py\n",
+            encoding="utf-8",
+        )
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse(stale_link.is_symlink())
+        self.assertFalse((cache / "uboe_has_updates.cpython-311.pyc").exists())
+        self.assertNotIn("uboe_has_updates", exclude.read_text(encoding="utf-8"))
+        self.assertIn("moonraker/components/keep.py", exclude.read_text(encoding="utf-8"))
+        self.assertTrue((components / "uboe_vaoc.py").is_symlink())
+
+    def test_removed_component_is_unlinked(self):
+        components = self.home / "moonraker/moonraker/components"
+        (self.checkout / "uboe_has_updates.py").touch()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((components / "uboe_has_updates.py").is_symlink())
+        (self.checkout / "uboe_has_updates.py").unlink()
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertFalse((components / "uboe_has_updates.py").is_symlink())
+        exclude = self.home / "moonraker/.git/info/exclude"
+        self.assertNotIn("uboe_has_updates", exclude.read_text(encoding="utf-8"))
+        self.assertIn("moonraker/components/uboe_vaoc.py", exclude.read_text(encoding="utf-8"))
+
+    def test_regular_file_at_stale_name_is_not_removed(self):
+        components = self.home / "moonraker/moonraker/components"
+        regular = components / "uboe_has_updates.py"
+        regular.write_text("# user copy\n", encoding="utf-8")
+        result = self.install()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(regular.read_text(encoding="utf-8"), "# user copy\n")
+
     def test_invalid_or_missing_destination_directory_fails(self):
         for value in ("relative.cfg\n", "/one\n/two\n", f"{self.home}/missing/vaoc.cfg\n"):
             with self.subTest(value=value):

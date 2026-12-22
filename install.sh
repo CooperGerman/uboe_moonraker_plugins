@@ -40,6 +40,29 @@ if [ ! -d "$(dirname "${VAOC_CONFIG_PATH}")" ]; then
 	exit 1
 fi
 
+EXCLUDE_FILE="${HOME}/moonraker/.git/info/exclude"
+
+# Remove a previously linked component that has since been renamed or removed
+# from this repository, so stale symlinks, bytecode and git excludes do not linger.
+remove_stale_component() {
+	local base="$1"
+	if [ ! -f "${SCRIPT_DIR}/${base}" ]; then
+		if [ -L "${MOONRAKER_DIR}/components/${base}" ]; then
+			rm -f "${MOONRAKER_DIR}/components/${base}"
+			echo "Removed stale link: ${base}"
+		fi
+		rm -f "${MOONRAKER_DIR}/components/__pycache__/${base%.py}."*.pyc
+		local exclude_entry="moonraker/components/${base}"
+		if [ -f "${EXCLUDE_FILE}" ] && grep -qF "${exclude_entry}" "${EXCLUDE_FILE}"; then
+			grep -vxF "${exclude_entry}" "${EXCLUDE_FILE}" > "${EXCLUDE_FILE}.tmp" || true
+			mv "${EXCLUDE_FILE}.tmp" "${EXCLUDE_FILE}"
+			echo "Removed stale git exclude: ${exclude_entry}"
+		fi
+	fi
+}
+
+remove_stale_component "uboe_has_updates.py"
+
 echo "Linking .py files from ${SCRIPT_DIR} to ${MOONRAKER_DIR}/components"
 
 # Find and symlink all .py files in the script directory (not subdirectories)
@@ -57,8 +80,8 @@ for f in "${SCRIPT_DIR}"/*.py ; do
 		echo "Linked: ${base}"
 		# Add the symlinked file to git's local exclude list to avoid it showing as untracked
 		exclude_entry="moonraker/components/${base}"
-		if ! grep -qF "${exclude_entry}" "${HOME}/moonraker/.git/info/exclude"; then
-			echo "${exclude_entry}" >> "${HOME}/moonraker/.git/info/exclude"
+		if ! grep -qF "${exclude_entry}" "${EXCLUDE_FILE}"; then
+			echo "${exclude_entry}" >> "${EXCLUDE_FILE}"
 			echo "Added to git exclude: ${exclude_entry}"
 		fi
 	fi

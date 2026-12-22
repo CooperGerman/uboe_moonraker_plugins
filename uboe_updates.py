@@ -1,33 +1,30 @@
-# Spool Change Estimator Plugin
-# Moonraker plugin to perform spool change estimations during print
+# Uboe Updates Plugin
+# Moonraker plugin to check configured repositories for updates and update them.
 #
-# This plugin updates the spool change estimation data in the database and provides an API to retrieve it.
+# Reports update status to the Klipper console and offers a Mainsail prompt when
+# updates are available.
 from __future__ import annotations
-import json
 import logging
 import asyncio
 import shlex
-from logging import config, error
 import os
-from typing import TYPE_CHECKING, Dict, Any, Optional, List, Callable
-from packaging.version import Version
-from datetime import datetime, time, timedelta
-from .additional_pre_print_checks import AdditionalPrePrintChecks
-from ..common import JobEvent
-from ..components.uboe_metadata import ExtrusionPoints
+from typing import TYPE_CHECKING, Dict, Any, Optional, List
+
+from .uboe_libs.console import log_to_console
 
 if TYPE_CHECKING:
-	from ..components.spoolman import SpoolManager
-	from ..components.mmu_server import MmuServer
-	from ..confighelper import ConfigHelper, ConfigError
+	from ..confighelper import ConfigHelper
 	from ..components.klippy_apis import KlippyAPI as APIComp
-	from ..components.klippy_connection import KlippyConnection
 	from ..components.shell_command import ShellCommandFactory
-	from ..components.file_manager.file_manager import FileManager
-	from ..components.file_manager.metadata import MetadataStorage
-	from ..components.database import MoonrakerDatabase
 
-class UboeHasUpdates:
+# G-code that dismisses the action:prompt dialog
+PROMPT_END_COMMAND = 'RESPOND TYPE=command MSG="action:prompt_end"'
+# Button action for the same effect. Mainsail splits a ``prompt_button`` spec on
+# ``|`` and sends the second field to ``printer.gcode.script``, so the action
+# can be a RESPOND command (unquoted, since the spec is not shell-parsed).
+PROMPT_END_ACTION = "RESPOND type=command msg=action:prompt_end"
+
+class UboeUpdates:
 	def __init__(self, config: ConfigHelper):
 		self.config = config
 		self.server = config.get_server()
@@ -57,10 +54,10 @@ class UboeHasUpdates:
 
 	async def cmd_UBOE_HAS_UPDATES(self) -> None:
 		"""
-  		Iterate over all repos and check if they have available updates.
-		If some are found display them in a popup window prompting to resume or update them.
-  		"""
-		# Iterate over all repos and check if they have available updates
+		Iterate over all repos and check if they have available updates.
+		Report the status in the console; if updates are found also display a
+		popup window prompting to resume or update them.
+		"""
 		updates_available = []
 		check_failures = []
 		self.outdated_repos = updates_available
@@ -72,38 +69,57 @@ class UboeHasUpdates:
 				logging.error("Unable to check repository %s for updates: %s", repo, e)
 				check_failures.append(repo)
 
-		if updates_available or check_failures:
-			message = ""
-			if updates_available:
-				message = "The following repos have updates available:\n" + "\n".join(updates_available)
-			if check_failures:
-				if message:
-					message += "\n\n"
-				message += "Unable to check these repos:\n" + "\n".join(check_failures)
+		status_lines: List[str] = []
+		if updates_available:
+			status_lines.append(
+				"Updates available for:\n"
+				+ "\n".join(f"  {os.path.basename(repo)}" for repo in updates_available)
+			)
+		if check_failures:
+			status_lines.append(
+				"Unable to check:\n"
+				+ "\n".join(f"  {os.path.basename(repo)}" for repo in check_failures)
+			)
+		if not status_lines:
+			status_lines = [
+				f"No updates available for {os.path.basename(repo)}."
+				for repo in self.repos
+			]
+
+		if updates_available:
+			severity = "warning"
+		elif check_failures:
+			severity = "error"
+		else:
+			severity = "success"
+		await self._log_to_console(
+			msg="\n".join(status_lines),
+			severity=severity,
+			reason="Update Check",
+		)
+
+		# Clear the previous dialog before deciding whether to show a new one
+		await self.close_popup()
+
+		if check_failures and not updates_available:
 			await self._build_custom_popup(
-				title="Updates Available" if updates_available else "Update Check Failed",
+				title="Update Check Failed",
+				message="Unable to check these repos:\n" + "\n".join(check_failures),
+				custom_msg="Check the Moonraker log for details.",
+				buttons=[],
+			)
+		elif updates_available:
+			message = "The following repos have updates available:\n" + "\n".join(updates_available)
+			if check_failures:
+				message += "\n\nUnable to check these repos:\n" + "\n".join(check_failures)
+			await self._build_custom_popup(
+				title="Updates Available",
 				message=message,
-				custom_msg=(
-					"Please update them before resuming the print."
-					if updates_available else
-					"Check the Moonraker log for details."
-				),
+				custom_msg="Please update them before resuming the print.",
 				buttons=[
 					{"label": "UPDATE ALL", "action": "UBOE_UPDATE_ALL", "severity": "warning"},
 					{"label": "RESUME", "action": "RESUME", "severity": "primary"},
-				] if updates_available else None
-			)
-		else:
-			msg: List[str] = []
-			for repo in self.repos:
-				# get repo basename
-				repo_basename = os.path.basename(repo)
-				msg.append(f"No updates available for {repo_basename}.")
-			await self._log_to_console(
-				msg="\n".join(msg),
-				severity="success",
-				reason="Update Check",
-				popup=False
+				],
 			)
 
 	async def cmd_UBOE_UPDATE_ALL(self) -> None:
@@ -111,6 +127,7 @@ class UboeHasUpdates:
 		Update every repo found outdated by the last check, then restart
 		klipper and moonraker like the builtin update_manager does.
 		"""
+		await self.close_popup()
 		if self.update_lock.locked():
 			return
 		async with self.update_lock:
@@ -133,14 +150,36 @@ class UboeHasUpdates:
 					failed.append(f"{os.path.basename(repo)}: {self._error_reason(e)}")
 			self.outdated_repos = [r for r in self.outdated_repos if r not in updated]
 			if failed:
+				last_status = (
+					"Updated:\n" + "\n".join(f"  {os.path.basename(r)}" for r in updated) + "\n"
+					if updated else ""
+				)
+				await self._log_to_console(
+					msg=f"{last_status}Unable to update:\n" + "\n".join(f"  {line}" for line in failed),
+					severity="error",
+					reason="Updates",
+				)
 				await self._build_custom_popup(
 					title="Update Failed",
 					message="Unable to update these repos:\n" + "\n".join(failed),
-					custom_msg="Check the Moonraker log for details."
+					custom_msg="Check the Moonraker log for details.",
+					buttons=[],
 				)
 				return
 			if updated:
+				await self._log_to_console(
+					msg="Updated:\n" + "\n".join(f"  {os.path.basename(r)}" for r in updated)
+						+ "\nRestarting Klipper and Moonraker.",
+					severity="success",
+					reason="Updates",
+				)
 				await self._restart_services()
+			else:
+				await self._log_to_console(
+					msg="No updates available.",
+					severity="info",
+					reason="Updates",
+				)
 
 	@staticmethod
 	def _error_reason(e: Exception) -> str:
@@ -205,12 +244,15 @@ class UboeHasUpdates:
 		"""Initialize component"""
 		try:
 			self.shell_command = self.server.lookup_component("shell_command")
-			self.additional_pre_print_checks : AdditionalPrePrintChecks = self.server.lookup_component("additional_pre_print_checks")
 		except Exception as e:
 			raise self.config.error(f"[{self.config.get_name()}]: {e}")
 
-	async def _log_to_console(self, msg: str = "Empty message", severity: str = "info", reason: str = "Spool Change Estimate", popup: bool = False) -> None:
-		await self.additional_pre_print_checks._log_to_console(msg, severity, reason, popup=popup)
+	async def _log_to_console(self, msg: str = "Empty message", severity: str = "info", reason: str = "Updates", popup: bool = False) -> None:
+		await log_to_console(self.klippy_apis, msg, severity, reason, popup=popup)
+
+	async def close_popup(self) -> None:
+		"""Close the action:prompt dialog, if one is open."""
+		await self.klippy_apis.run_gcode(PROMPT_END_COMMAND)
 
 	async def _build_custom_popup(self, title: str, message: str, custom_msg: str = "", buttons: Optional[List[Dict[str, Any]]] = None) -> None:
 		'''
@@ -245,15 +287,18 @@ class UboeHasUpdates:
 				commands.append(f'RESPOND TYPE=command MSG="action:prompt_text {line}"')
 		else:
 			commands.append('RESPOND TYPE=command MSG="action:prompt_text After fixing, call RESUME to continue printing"')
-		if buttons:
-			commands.append('RESPOND TYPE=command MSG="action:prompt_button_group_start"')
-			for button in buttons or []:
-				commands.append(f'RESPOND TYPE=command MSG="action:prompt_button {button["label"]}|{button["action"]}|{button["severity"]}"')
-			commands.append('RESPOND TYPE=command MSG="action:prompt_button_group_end"')
+		# Every popup gets a CLOSE button so the dialog can always be dismissed
+		buttons = list(buttons or [])
+		if not any(button.get("action") == PROMPT_END_ACTION for button in buttons):
+			buttons.append({"label": "CLOSE", "action": PROMPT_END_ACTION, "severity": "secondary"})
+		commands.append('RESPOND TYPE=command MSG="action:prompt_button_group_start"')
+		for button in buttons:
+			commands.append(f'RESPOND TYPE=command MSG="action:prompt_button {button["label"]}|{button["action"]}|{button["severity"]}"')
+		commands.append('RESPOND TYPE=command MSG="action:prompt_button_group_end"')
 
 		commands.append('RESPOND TYPE=command MSG="action:prompt_show"')
 		for cmd in commands:
 			await self.klippy_apis.run_gcode(cmd)
 
-def load_component(config: ConfigHelper) -> UboeHasUpdates:
-	return UboeHasUpdates(config)
+def load_component(config: ConfigHelper) -> UboeUpdates:
+	return UboeUpdates(config)
