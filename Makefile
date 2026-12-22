@@ -10,7 +10,7 @@
 ##  `"Y8888Y"'  `"8Ybbd8"'   `"YbbdP"'   `"Ybbd8"'
 ##
 ###############################################################################
-## © Copyright 2023 Uboe S.A.S
+## © Copyright 2027 Uboe S.A.S
 ## File:        Makefile
 ## Author(s):   Y.L.P.
 ## Description: Automation
